@@ -53,6 +53,15 @@ func (e *escBuilder) MoveTo(x, y int) {
 	e.buf = append(e.buf, 'H')
 }
 
+// MoveToCol moves the cursor to column x on the current line (CHA: CSI col G).
+// x is 0-indexed; ANSI sequences use 1-indexed columns.
+func (e *escBuilder) MoveToCol(x int) {
+	x = max(x, 0)
+	e.writeCSI()
+	e.writeInt(x + 1)
+	e.buf = append(e.buf, 'G')
+}
+
 // MoveUp moves the cursor up by n rows.
 func (e *escBuilder) MoveUp(n int) {
 	if n <= 0 {

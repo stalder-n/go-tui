@@ -84,5 +84,5 @@ func (a *App) setMouseMotion(enabled bool) {
 // (not inline, not a dynamic alternate-screen overlay) with mouse reporting off,
 // which is exactly when alternate-scroll should be active.
 func (a *App) baseFullScreenNoMouse() bool {
-	return !a.mouseEnabled && a.inlineHeight == 0 && !a.inAlternateScreen
+	return !a.mouseEnabled && !a.isInlineMode() && !a.inAlternateScreen
 }

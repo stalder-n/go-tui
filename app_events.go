@@ -48,7 +48,15 @@ func (a *App) Dispatch(event Event) bool {
 	case MouseEvent:
 		e.app = a
 		// Inline mode: translate terminal-space Y to buffer-space Y
-		if !a.inAlternateScreen && a.inlineHeight > 0 {
+		if !a.inAlternateScreen && a.inlineTrailing {
+			_, termHeight := a.terminal.Size()
+			startRow := max(termHeight-a.trailing.liveRows, 0)
+			e.Y -= startRow
+			if e.Y < 0 || e.Y >= a.trailing.liveRows {
+				a.dispatchMouseHover(e.X, e.Y, false)
+				return false
+			}
+		} else if !a.inAlternateScreen && a.inlineHeight > 0 {
 			e.Y -= a.inlineStartRow
 			if e.Y < 0 || e.Y >= a.inlineHeight {
 				a.dispatchMouseHover(e.X, e.Y, false)
@@ -83,6 +91,18 @@ func (a *App) Dispatch(event Event) bool {
 	case ResizeEvent:
 		if a.inAlternateScreen {
 			a.buffer.Resize(e.Width, e.Height)
+		} else if a.inlineTrailing {
+			widthChanged := a.trailing.lastWidth > 0 && e.Width != a.trailing.lastWidth
+			a.trailing.lastWidth = e.Width
+			a.needsFullRedraw = true
+			if a.root != nil {
+				a.root.MarkDirty()
+			}
+			a.MarkDirty()
+			if widthChanged && a.onInlineWidthResize != nil {
+				a.onInlineWidthResize(e.Width, e.Height)
+			}
+			return true
 		} else if a.inlineHeight > 0 {
 			a.syncInlineGeometryOnResize(e.Width, e.Height)
 		} else {
@@ -235,4 +255,7 @@ func (a *App) syncInlineGeometryOnResize(width, termHeight int) {
 
 	a.buffer.Resize(width, a.inlineHeight)
 	a.invalidateInlineLayoutForWidthChange(a.inlineStartRow)
+	if a.onInlineWidthResize != nil {
+		a.onInlineWidthResize(width, termHeight)
+	}
 }

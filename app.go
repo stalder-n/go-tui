@@ -69,15 +69,18 @@ type App struct {
 	hoverStale         bool
 	hoverUsed          bool // an attached element has hover callbacks or classes
 
-	// Inline mode (set via WithInlineHeight)
-	inlineHeight       int               // Number of rows for inline widget (0 = full screen mode)
-	inlineStartRow     int               // Terminal row where inline region starts (calculated at init)
-	inlineClearFromRow int               // Clear from this row on the next inline full redraw (valid when inlineClearPending)
-	inlineClearPending bool              // Set when a resize moved the widget down, leaving stale rows above the new start row
-	inlineStartupMode  InlineStartupMode // Startup behavior for inline viewport ownership
-	inlineLayout       inlineLayoutState
-	inlineSession      *inlineSession
-	activeStreamWriter *inlineStreamWriter
+	// Inline mode (set via WithInlineHeight or WithInlineAutoHeight)
+	inlineHeight        int               // Number of rows for fixed inline widget (0 = disabled)
+	inlineTrailing      bool              // Auto-height trailing-block inline mode
+	inlineStartRow      int               // Terminal row where fixed inline region starts (calculated at init)
+	inlineClearFromRow  int               // Clear from this row on the next inline full redraw (valid when inlineClearPending)
+	inlineClearPending  bool              // Set when a resize moved the widget down, leaving stale rows above the new start row
+	inlineStartupMode   InlineStartupMode // Startup behavior for inline viewport ownership
+	inlineLayout        inlineLayoutState
+	inlineSession       *inlineSession
+	activeStreamWriter  *inlineStreamWriter
+	onInlineWidthResize func(width, height int)
+	trailing            inlineTrailingState
 
 	// Overlay rendering
 	overlays []*overlayEntry
@@ -88,6 +91,7 @@ type App struct {
 	// Dynamic alternate screen mode (for overlays like settings panels)
 	inAlternateScreen   bool // Currently in alternate screen overlay
 	savedInlineHeight   int  // Preserved inlineHeight when entering alternate
+	savedInlineTrailing bool // Preserved inlineTrailing when entering alternate
 	savedInlineStartRow int  // Preserved inlineStartRow when entering alternate
 	savedInlineLayout   inlineLayoutState
 
@@ -173,7 +177,7 @@ func NewApp(opts ...AppOption) (*App, error) {
 	if !app.mouseExplicit {
 		// Inline mode: disable mouse to preserve terminal scrollback
 		// Full screen mode: enable mouse for click/scroll handling
-		app.mouseEnabled = app.inlineHeight == 0
+		app.mouseEnabled = !app.isInlineMode()
 	}
 
 	// Get terminal size
@@ -208,7 +212,7 @@ func NewApp(opts ...AppOption) (*App, error) {
 			reader.Close()
 			app.disableInputReporting()
 			terminal.ShowCursor()
-			if app.inlineHeight == 0 {
+			if !app.isInlineMode() {
 				terminal.ExitAltScreen()
 			}
 			terminal.DisableKittyKeyboard()
@@ -274,7 +278,7 @@ func NewAppWithReader(reader EventReader, opts ...AppOption) (*App, error) {
 	if !app.mouseExplicit {
 		// Inline mode: disable mouse to preserve terminal scrollback
 		// Full screen mode: enable mouse for click/scroll handling
-		app.mouseEnabled = app.inlineHeight == 0
+		app.mouseEnabled = !app.isInlineMode()
 	}
 
 	// Get terminal size
@@ -309,7 +313,7 @@ func NewAppWithReader(reader EventReader, opts ...AppOption) (*App, error) {
 			reader.Close()
 			app.disableInputReporting()
 			terminal.ShowCursor()
-			if app.inlineHeight == 0 {
+			if !app.isInlineMode() {
 				terminal.ExitAltScreen()
 			}
 			terminal.DisableKittyKeyboard()

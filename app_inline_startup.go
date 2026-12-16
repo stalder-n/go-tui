@@ -6,6 +6,10 @@ import (
 )
 
 func (a *App) setupInitialScreen(width, termHeight int) {
+	if a.inlineTrailing {
+		a.setupTrailingScreen(width, termHeight)
+		return
+	}
 	if a.inlineHeight > 0 {
 		a.setupInlineScreen(width, termHeight)
 		return
@@ -19,6 +23,23 @@ func (a *App) setupInitialScreen(width, termHeight int) {
 	// Without this, the diff-based renderer skips unchanged cells and the
 	// alternate screen may show the terminal's default background on cells
 	// the component didn't touch.
+	a.needsFullRedraw = true
+}
+
+func (a *App) setupTrailingScreen(width, termHeight int) {
+	a.trailing.lastWidth = width
+	a.trailing.liveRows = 0
+	a.trailing.cursorRow = 0
+	a.buffer = NewBuffer(width, 1)
+
+	switch a.inlineStartupMode {
+	case InlineStartupFreshViewport:
+		a.clearVisibleViewport()
+	case InlineStartupSoftReset:
+		a.softResetVisibleViewport(termHeight)
+		a.terminal.SetCursor(0, 0)
+	}
+
 	a.needsFullRedraw = true
 }
 

@@ -205,7 +205,40 @@ func WithInlineHeight(rows int) AppOption {
 		if rows < 1 {
 			return fmt.Errorf("inline height must be at least 1 row")
 		}
+		if a.inlineTrailing {
+			return fmt.Errorf("WithInlineHeight cannot be combined with WithInlineAutoHeight")
+		}
 		a.inlineHeight = rows
+		return nil
+	}
+}
+
+// WithInlineAutoHeight enables auto-sizing trailing-block inline mode.
+// Unlike WithInlineHeight, the live widget is not anchored at a fixed bottom
+// band; it grows and shrinks to match the root element's intrinsic height up to
+// maxRows (or termHeight-1 when maxRows == 0), hugging the last committed row
+// with zero blank gap rows when shrinking. History commits via PrintAbove*
+// and PrintAboveElement are buffered and flushed inside the synchronized frame.
+func WithInlineAutoHeight(maxRows int) AppOption {
+	return func(a *App) error {
+		if maxRows < 0 {
+			return fmt.Errorf("inline max rows cannot be negative")
+		}
+		if a.inlineHeight > 0 {
+			return fmt.Errorf("WithInlineAutoHeight cannot be combined with WithInlineHeight")
+		}
+		a.inlineTrailing = true
+		a.trailing.maxRows = maxRows
+		return nil
+	}
+}
+
+// WithOnInlineWidthResize registers a callback invoked on inline terminal
+// width changes (before the next frame renders), allowing applications to clear
+// and replay retained scrollback history via ResetInlineForReplay.
+func WithOnInlineWidthResize(fn func(width, height int)) AppOption {
+	return func(a *App) error {
+		a.onInlineWidthResize = fn
 		return nil
 	}
 }
