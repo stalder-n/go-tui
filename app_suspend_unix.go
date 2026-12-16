@@ -23,10 +23,14 @@ func (a *App) suspendTerminal() {
 		// Dynamic alternate screen overlay: exit overlay first, then
 		// handle the underlying mode (inline or full-screen).
 		a.terminal.ExitAltScreen()
-		if a.savedInlineHeight > 0 {
+		if a.savedInlineTrailing {
+			a.teardownTrailingInline()
+		} else if a.savedInlineHeight > 0 {
 			a.terminal.SetCursor(0, a.savedInlineStartRow)
 			a.terminal.ClearToEnd()
 		}
+	} else if a.inlineTrailing {
+		a.teardownTrailingInline()
 	} else if a.inlineHeight > 0 {
 		// Inline mode: clear the widget area and position the cursor there.
 		// The scrollback history above the widget is untouched. Shell job
@@ -70,6 +74,17 @@ func (a *App) resumeTerminal() {
 		}
 		a.terminal.EnterAltScreen()
 		a.terminal.Clear()
+	} else if a.inlineTrailing {
+		width, termHeight := a.terminal.Size()
+		a.trailing.liveRows = 0
+		a.trailing.cursorRow = 0
+		a.terminal.ResetStyle()
+		if a.trailing.lastWidth > 0 && width != a.trailing.lastWidth {
+			a.trailing.lastWidth = width
+			if a.onInlineWidthResize != nil {
+				a.onInlineWidthResize(width, termHeight)
+			}
+		}
 	} else if a.inlineHeight > 0 {
 		// Inline mode: the shell printed job control messages while stopped.
 		// Recalculate where the widget should be drawn.

@@ -28,6 +28,29 @@ func (a *App) Close() error {
 			a.signalCleanup()
 		}
 
+		// Handle trailing auto-height inline teardown first so input reporting,
+		// Kitty pop, cursor show, and raw-mode exit are the final terminal ops.
+		if a.inlineTrailing || (a.inAlternateScreen && a.savedInlineTrailing) {
+			if a.inAlternateScreen {
+				a.terminal.ExitAltScreen()
+			}
+			a.teardownTrailingInline()
+			a.disableInputReporting()
+			a.terminal.DisableKittyKeyboard()
+			a.terminal.ShowCursor()
+			if err := a.terminal.ExitRawMode(); err != nil {
+				if a.reader != nil {
+					a.reader.Close()
+				}
+				closeErr = err
+				return
+			}
+			if a.reader != nil {
+				closeErr = a.reader.Close()
+			}
+			return
+		}
+
 		// Disable mouse event reporting, or alternate-scroll if that was used.
 		a.disableInputReporting()
 
@@ -119,7 +142,7 @@ func (a *App) PrintAbovelnAsync(format string, args ...any) {
 }
 
 func (a *App) printAboveFormatted(async, trailingNewline bool, format string, args ...any) {
-	if a.inlineHeight == 0 {
+	if !a.isInlineMode() {
 		return
 	}
 
@@ -165,7 +188,7 @@ func (a *App) QueuePrintAboveStyledln(format string, args ...any) {
 }
 
 func (a *App) printAboveStyledFormatted(async, trailingNewline bool, format string, args ...any) {
-	if a.inlineHeight == 0 {
+	if !a.isInlineMode() {
 		return
 	}
 
@@ -185,6 +208,10 @@ func (a *App) printAboveStyledFormatted(async, trailingNewline bool, format stri
 }
 
 func (a *App) printAboveStyledRaw(content string) {
+	if a.inlineTrailing {
+		a.queueTrailingText(content, true)
+		return
+	}
 	if a.inlineStartRow < 1 {
 		return
 	}
@@ -207,11 +234,15 @@ func (a *App) printAboveStyledRaw(content string) {
 // No-op if not in inline mode.
 // Must be called from the app's main event loop.
 func (a *App) PrintAboveElement(v Viewable) {
-	if a.inlineHeight == 0 || v == nil {
+	if !a.isInlineMode() || v == nil {
 		return
 	}
 	el := v.GetRoot()
 	if el == nil {
+		return
+	}
+	if a.inlineTrailing {
+		a.printAboveElementTrailing(el)
 		return
 	}
 	if a.inlineStartRow < 1 {
@@ -248,7 +279,7 @@ func (a *App) PrintAboveElement(v Viewable) {
 // The element is rendered and inserted on the main event loop.
 // Safe to call from any goroutine.
 func (a *App) QueuePrintAboveElement(v Viewable) {
-	if a.inlineHeight == 0 || v == nil {
+	if !a.isInlineMode() || v == nil {
 		return
 	}
 	a.QueueUpdate(func() {
@@ -261,8 +292,8 @@ func (a *App) QueuePrintAboveElement(v Viewable) {
 // The height change takes effect immediately.
 // Should be called from render functions or the main event loop.
 func (a *App) SetInlineHeight(rows int) {
-	if a.inlineHeight == 0 {
-		return // Not in inline mode
+	if a.inlineTrailing || a.inlineHeight == 0 {
+		return // Not in fixed-height inline mode
 	}
 	if rows < 1 {
 		rows = 1
@@ -300,6 +331,9 @@ func (a *App) SetInlineHeight(rows int) {
 
 // InlineHeight returns the current inline height (0 if not in inline mode).
 func (a *App) InlineHeight() int {
+	if a.inlineTrailing {
+		return a.trailing.liveRows
+	}
 	return a.inlineHeight
 }
 
@@ -308,6 +342,10 @@ func (a *App) InlineHeight() int {
 // the user to scroll back through history with their terminal's scroll feature.
 // Must be called from the main event loop.
 func (a *App) printAboveRaw(content string) {
+	if a.inlineTrailing {
+		a.queueTrailingText(content, false)
+		return
+	}
 	if a.inlineStartRow < 1 {
 		return // No room above widget
 	}
@@ -338,14 +376,19 @@ func (a *App) ensureInlineSession() {
 // Returns a no-op writer if not in inline mode.
 // The writer is goroutine-safe.
 func (a *App) StreamAbove() *StreamWriter {
-	if a.inlineHeight == 0 {
+	if !a.isInlineMode() {
 		return &StreamWriter{w: &nopStreamWriter{}, nop: true}
 	}
 
 	// Finalize any existing stream writer.
 	if a.activeStreamWriter != nil {
-		a.ensureInlineSession()
-		a.inlineSession.finalizePartial(&a.inlineLayout)
+		if a.inlineTrailing {
+			width, _ := a.terminal.Size()
+			a.flushTrailingPartial(width, true)
+		} else {
+			a.ensureInlineSession()
+			a.inlineSession.finalizePartial(&a.inlineLayout)
+		}
 		a.activeStreamWriter.closed.Store(true)
 	}
 

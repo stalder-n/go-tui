@@ -26,6 +26,10 @@ func (w *inlineStreamWriter) Write(p []byte) (int, error) {
 	copy(data, p)
 
 	w.app.QueueUpdate(func() {
+		if w.app.inlineTrailing {
+			w.app.queueTrailingText(string(data), true)
+			return
+		}
 		w.app.ensureInlineSession()
 		w.app.inlineSession.ensureInitialized(&w.app.inlineLayout, w.app.inlineStartRow)
 		width, _ := w.app.terminal.Size()
@@ -40,6 +44,14 @@ func (w *inlineStreamWriter) Close() error {
 		return nil // already closed
 	}
 	w.app.QueueUpdate(func() {
+		if w.app.inlineTrailing {
+			width, _ := w.app.terminal.Size()
+			w.app.flushTrailingPartial(width, true)
+			if w.app.activeStreamWriter == w {
+				w.app.activeStreamWriter = nil
+			}
+			return
+		}
 		w.app.ensureInlineSession()
 		w.app.inlineSession.finalizePartial(&w.app.inlineLayout)
 		if w.app.activeStreamWriter == w {

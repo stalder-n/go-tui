@@ -21,6 +21,11 @@ func (a *App) Render() {
 func (a *App) renderFrame() {
 	width, termHeight := a.terminal.Size()
 
+	if !a.inAlternateScreen && a.inlineTrailing {
+		a.renderFrameTrailing(width, termHeight)
+		return
+	}
+
 	// Determine the render height based on mode
 	renderHeight := termHeight
 	if !a.inAlternateScreen && a.inlineHeight > 0 {
@@ -138,6 +143,11 @@ func (a *App) placeCursor() {
 	if a.manualCursor {
 		return
 	}
+	if !a.inAlternateScreen && a.inlineTrailing {
+		width, _ := a.terminal.Size()
+		a.placeCursorTrailing(width)
+		return
+	}
 	reporter, ok := a.focus.Focused().(CursorReporter)
 	if !ok {
 		a.terminal.HideCursor()
@@ -213,6 +223,15 @@ func (a *App) renderInline() {
 // cell to the terminal. Use this after resize events or when the terminal may
 // be corrupted.
 func (a *App) RenderFull() {
+	if !a.inAlternateScreen && a.isInlineMode() {
+		a.needsFullRedraw = true
+		a.renderFrame()
+		a.rebuildDispatchTable()
+		a.enableHoverMotion()
+		a.recheckHover()
+		return
+	}
+
 	width, height := a.terminal.Size()
 
 	// Clear buffer

@@ -111,7 +111,7 @@ func (m *Modal) KeyMap() KeyMap {
 	// In inline mode without alternate screen, overlays are not rendered
 	// (registerOverlay silently skips them). Returning preemptive bindings
 	// here would block all keyboard input with no visible modal.
-	if m.app != nil && !m.app.inAlternateScreen && m.app.inlineHeight > 0 {
+	if m.app != nil && !m.app.inAlternateScreen && m.app.isInlineMode() {
 		return nil
 	}
 	var km KeyMap

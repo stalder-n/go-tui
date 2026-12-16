@@ -18,8 +18,8 @@ type overlayEntry struct {
 // testing all assume a full-screen buffer. Use EnterAlternateScreen()
 // before opening a modal from inline mode.
 func (a *App) registerOverlay(el *Element, backdrop string, trapFocus bool, needsFocusInit bool) {
-	if !a.inAlternateScreen && a.inlineHeight > 0 {
-		debug.Log("registerOverlay: ignored in inline mode (inlineHeight=%d); use EnterAlternateScreen() before opening a modal", a.inlineHeight)
+	if !a.inAlternateScreen && a.isInlineMode() {
+		debug.Log("registerOverlay: ignored in inline mode; use EnterAlternateScreen() before opening a modal")
 		return
 	}
 	a.overlays = append(a.overlays, &overlayEntry{

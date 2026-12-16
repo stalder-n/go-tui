@@ -12,6 +12,7 @@ func (a *App) EnterAlternateScreen() error {
 
 	// Save current inline mode state for restoration
 	a.savedInlineHeight = a.inlineHeight
+	a.savedInlineTrailing = a.inlineTrailing
 	a.savedInlineStartRow = a.inlineStartRow
 	a.savedInlineLayout = a.inlineLayout
 
@@ -19,7 +20,9 @@ func (a *App) EnterAlternateScreen() error {
 	width, height := a.terminal.Size()
 
 	// If currently in inline mode, clear the inline region first
-	if a.inlineHeight > 0 {
+	if a.inlineTrailing {
+		a.teardownTrailingInline()
+	} else if a.inlineHeight > 0 {
 		a.terminal.SetCursor(0, a.inlineStartRow)
 		a.terminal.ClearToEnd()
 	}
@@ -30,6 +33,7 @@ func (a *App) EnterAlternateScreen() error {
 	// Update internal state to full-screen mode
 	a.inAlternateScreen = true
 	a.inlineHeight = 0
+	a.inlineTrailing = false
 	a.inlineStartRow = 0
 
 	// Resize buffer to full terminal size
@@ -58,15 +62,28 @@ func (a *App) ExitAlternateScreen() error {
 
 	// Restore inline mode state
 	a.inlineHeight = a.savedInlineHeight
+	a.inlineTrailing = a.savedInlineTrailing
 	a.inlineStartRow = a.savedInlineStartRow
 	a.inlineLayout = a.savedInlineLayout
+	a.savedInlineTrailing = false
 	a.inAlternateScreen = false
 
 	// Get terminal dimensions
 	width, height := a.terminal.Size()
 
 	// Reconfigure buffer for restored mode
-	if a.inlineHeight > 0 {
+	if a.inlineTrailing {
+		a.trailing.liveRows = 0
+		a.trailing.cursorRow = 0
+		a.terminal.ResetStyle()
+		if a.trailing.lastWidth > 0 && width != a.trailing.lastWidth {
+			a.trailing.lastWidth = width
+			if a.onInlineWidthResize != nil {
+				a.onInlineWidthResize(width, height)
+			}
+		}
+		a.buffer.Resize(width, 1)
+	} else if a.inlineHeight > 0 {
 		// Inline mode: recalculate start row, resize buffer to inline height
 		a.inlineStartRow = max(height-a.inlineHeight, 0)
 		a.inlineLayout.clamp(a.inlineStartRow)
