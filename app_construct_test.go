@@ -208,3 +208,45 @@ func TestApp_EventQueue(t *testing.T) {
 		t.Error("function received from the watcher queue was not the one sent")
 	}
 }
+
+type focusHostComponent struct {
+	first  *Element
+	editor *TextArea
+}
+
+func (f *focusHostComponent) Render(app *App) *Element {
+	root := New(WithDirection(Column))
+	f.first = New(WithFocusable(true), WithText("first"))
+	root.AddChild(f.first, app.MountInstance(f, "editor", f.editor))
+	return root
+}
+
+func TestNewAppWithTerminal_AndSetFocus(t *testing.T) {
+	if _, err := NewAppWithTerminal(nil, nil); err == nil {
+		t.Fatal("NewAppWithTerminal(nil, nil) error = nil, want error")
+	}
+
+	emu := NewEmulatorTerminal(40, 10)
+	app, err := NewAppWithTerminal(emu, nil)
+	if err != nil {
+		t.Fatalf("NewAppWithTerminal() error = %v", err)
+	}
+	defer app.Close()
+
+	ta := NewTextArea(WithTextAreaWidth(20))
+	host := &focusHostComponent{editor: ta}
+	app.SetRootComponent(host)
+	app.Render()
+
+	// SetFocus accepts a mounted Component and focuses its focusable element.
+	app.SetFocus(ta)
+	if !ta.IsFocused() {
+		t.Fatal("expected TextArea to be focused after app.SetFocus(ta)")
+	}
+
+	// SetFocus accepts an *Element directly too.
+	app.SetFocus(host.first)
+	if !host.first.IsFocused() || ta.IsFocused() {
+		t.Fatal("expected host.first to take focus from TextArea")
+	}
+}

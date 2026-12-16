@@ -416,3 +416,40 @@ func TestActiveBorderStyle(t *testing.T) {
 		})
 	}
 }
+
+func TestWithMeasureAndWithOnLayout(t *testing.T) {
+	var measuredWidths []int
+	var laidOutRect Rect
+
+	child := New(
+		WithWidthPercent(100),
+		WithMeasure(func(contentWidth int) int {
+			measuredWidths = append(measuredWidths, contentWidth)
+			if contentWidth < 10 {
+				return 3
+			}
+			return 1
+		}),
+		WithOnLayout(func(e *Element) {
+			laidOutRect = e.ContentRect()
+		}),
+	)
+	root := New(WithDirection(Column), WithPaddingTRBL(0, 1, 0, 1))
+	root.AddChild(child)
+
+	if got := root.HeightForWidth(12); got != 1 {
+		t.Fatalf("HeightForWidth(12) = %d, want 1", got)
+	}
+	if got := root.HeightForWidth(8); got != 3 {
+		t.Fatalf("HeightForWidth(8) = %d, want 3", got)
+	}
+	if len(measuredWidths) != 2 || measuredWidths[0] != 10 || measuredWidths[1] != 6 {
+		t.Fatalf("measuredWidths = %v, want [10 6]", measuredWidths)
+	}
+
+	buf := NewBuffer(8, 3)
+	root.RenderTo(buf, 8, 3)
+	if laidOutRect.Width != 6 {
+		t.Fatalf("laidOutRect.Width = %d, want 6", laidOutRect.Width)
+	}
+}

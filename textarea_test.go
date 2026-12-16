@@ -668,3 +668,72 @@ func TestTextArea_ZeroWidthSettles(t *testing.T) {
 		t.Errorf("wrapWidth() = %d, want 0 for a fully shrunk item", got)
 	}
 }
+
+func TestTextArea_MaxHeight_VerticalScrollAndCursor(t *testing.T) {
+	app := newTestApp(20, 6)
+	ta := NewTextArea(WithTextAreaWidth(10), WithTextAreaMaxHeight(3))
+	app.SetRootComponent(ta)
+	ta.BindApp(app)
+	ta.Focus()
+
+	ta.SetText("l1\nl2\nl3\nl4\nl5\nl6")
+	app.Render()
+
+	if got := ta.ScrollRow(); got != 3 {
+		t.Fatalf("ScrollRow() = %d, want 3", got)
+	}
+	term := app.terminal.(*MockTerminal)
+	rendered := strings.Split(term.StringTrimmed(), "\n")
+	if rendered[0] != "l4" || rendered[1] != "l5" || rendered[2] != "l6" {
+		t.Fatalf("rendered rows = %v, want [l4 l5 l6]", rendered[:3])
+	}
+	x, y, vis := ta.cursorColRow()
+	if !vis || x != 2 || y != 2 {
+		t.Fatalf("cursorColRow() = (%d, %d, %v), want (2, 2, true)", x, y, vis)
+	}
+
+	// Move up into earlier lines so scrollRow scrolls back up.
+	for range 4 {
+		ta.HandleEvent(KeyEvent{Key: KeyUp})
+	}
+	app.Render()
+	if got := ta.ScrollRow(); got != 1 {
+		t.Fatalf("ScrollRow() after KeyUp = %d, want 1", got)
+	}
+	x, y, vis = ta.cursorColRow()
+	if !vis || x != 2 || y != 0 {
+		t.Fatalf("cursorColRow() after KeyUp = (%d, %d, %v), want (2, 0, true)", x, y, vis)
+	}
+
+	// Deleting back under maxHeight resets scrollRow to 0.
+	ta.SetText("short\nline")
+	app.Render()
+	if got := ta.ScrollRow(); got != 0 {
+		t.Fatalf("ScrollRow() after shrink = %d, want 0", got)
+	}
+}
+
+func TestTextArea_HandlePaste(t *testing.T) {
+	app := newTestApp(40, 6)
+	submitted := 0
+	ta := NewTextArea(
+		WithTextAreaWidth(30),
+		WithTextAreaOnSubmit(func(string) { submitted++ }),
+	)
+	ta.BindApp(app)
+
+	if ta.HandlePaste(PasteEvent{Text: "ignored"}) {
+		t.Fatal("unfocused TextArea should not consume PasteEvent")
+	}
+
+	ta.Focus()
+	if !ta.HandleEvent(PasteEvent{Text: "alpha\r\nbeta\rgamma"}) {
+		t.Fatal("focused TextArea should consume PasteEvent")
+	}
+	if got := ta.Text(); got != "alpha\nbeta\ngamma" {
+		t.Errorf("Text() = %q, want %q", got, "alpha\nbeta\ngamma")
+	}
+	if submitted != 0 {
+		t.Errorf("onSubmit called %d times on paste, want 0", submitted)
+	}
+}

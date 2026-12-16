@@ -243,6 +243,17 @@ func WithOnInlineWidthResize(fn func(width, height int)) AppOption {
 	}
 }
 
+// WithOnInterrupt registers a callback invoked on the main loop when SIGINT is
+// received. If fn returns true (or no callback is configured), the app stops;
+// returning false keeps the app running so callers can implement multi-stage
+// interrupt cancellation.
+func WithOnInterrupt(fn func() (stop bool)) AppOption {
+	return func(a *App) error {
+		a.onInterrupt = fn
+		return nil
+	}
+}
+
 // WithInlineStartupMode configures how inline mode handles existing visible
 // terminal content at app startup.
 func WithInlineStartupMode(mode InlineStartupMode) AppOption {

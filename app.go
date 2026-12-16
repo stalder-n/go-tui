@@ -57,6 +57,7 @@ type App struct {
 	legacyKeyboard   bool          // Force legacy keyboard mode (skip Kitty protocol negotiation)
 	onSuspend        func()        // Called before suspending (Ctrl+Z / SIGTSTP)
 	onResume         func()        // Called after resuming (SIGCONT)
+	onInterrupt      func() bool   // Called on SIGINT; returning true stops the app
 	pendingRootApply func(*App)    // Root setter to run after initialization (used by WithRoot* options)
 
 	// Hover tracking (app_hover.go): entered elements deepest first, elements
@@ -125,135 +126,63 @@ type App struct {
 //   - Inline mode: mouse events disabled by default (preserves terminal scrollback)
 //   - Use WithMouse() or WithoutMouse() to explicitly override
 func NewApp(opts ...AppOption) (*App, error) {
-	// Create ANSITerminal from stdout/stdin
 	terminal, err := NewANSITerminal(os.Stdout, os.Stdin)
 	if err != nil {
 		return nil, err
 	}
 
-	// Enter raw mode
 	if err := terminal.EnterRawMode(); err != nil {
 		return nil, err
 	}
 
-	// Create EventReader from stdin
 	reader, err := NewEventReader(os.Stdin)
 	if err != nil {
-		// Clean up terminal state before returning error
 		terminal.ExitRawMode()
 		return nil, err
 	}
 
-	// Create empty FocusManager
-	focus := newFocusManager()
-
-	// Create app with defaults (options may override these)
-	// Note: buffer is created after options are applied to handle inline mode
-	app := &App{
-		terminal:       terminal,
-		reader:         reader,
-		focus:          focus,
-		stopCh:         make(chan struct{}),
-		stopped:        false,
-		inputLatency:   InputLatencyBlocking,  // Default: block until input arrives
-		frameDuration:  16 * time.Millisecond, // Default ~60fps
-		eventQueueSize: 256,                   // Default queue size
-		mounts:         newMountState(),
-		batch:          newBatchContext(),
-	}
-	app.resetRootSession()
-
-	// Apply options (may modify defaults above, including inlineHeight)
-	for _, opt := range opts {
-		if err := opt(app); err != nil {
-			// Clean up on option error
-			reader.Close()
-			terminal.ExitRawMode()
-			return nil, err
-		}
-	}
-
-	// Default mouse behavior based on mode (if not explicitly configured)
-	if !app.mouseExplicit {
-		// Inline mode: disable mouse to preserve terminal scrollback
-		// Full screen mode: enable mouse for click/scroll handling
-		app.mouseEnabled = !app.isInlineMode()
-	}
-
-	// Get terminal size
-	width, termHeight := terminal.Size()
-
-	// Set up screen mode BEFORE Kitty negotiation. The Kitty keyboard
-	// protocol stack is per-screen: entering alternate screen starts a
-	// fresh stack, discarding any modes pushed on the primary screen.
-	app.setupInitialScreen(width, termHeight)
-
-	// Negotiate Kitty keyboard protocol unless legacy mode was requested
-	if !app.legacyKeyboard {
-		terminal.NegotiateKittyKeyboard()
-	}
-
-	// Create event channels and start background goroutines
-	app.inputEvents = make(chan Event, app.eventQueueSize)
-	app.updates = make(chan Event, app.eventQueueSize)
-	app.merged = make(chan Event, app.eventQueueSize)
-	app.watcherQueue = make(chan func(), app.eventQueueSize)
-	app.startWatcherBridge()
-	app.startEventMerge()
-
-	// Apply terminal settings based on options
-	app.enableInputReporting()
-	terminal.HideCursor()
-
-	// Enable interrupt capability on the reader for SIGWINCH and shutdown wakeup
-	if interruptible, ok := reader.(InterruptibleReader); ok {
-		if err := interruptible.EnableInterrupt(); err != nil {
-			app.Stop() // Stop background goroutines (startWatcherBridge, startEventMerge)
-			reader.Close()
-			app.disableInputReporting()
-			terminal.ShowCursor()
-			if !app.isInlineMode() {
-				terminal.ExitAltScreen()
-			}
-			terminal.DisableKittyKeyboard()
-			terminal.ExitRawMode()
-			return nil, fmt.Errorf("failed to enable interrupt: %w", err)
-		}
-	}
-
-	// Set pending root if provided via WithRoot* option.
-	if app.pendingRootApply != nil {
-		app.pendingRootApply(app)
-		app.pendingRootApply = nil
-	}
-
-	return app, nil
+	return initApp(terminal, reader, opts...)
 }
 
 // NewAppWithReader creates an App with a custom EventReader.
 // This is useful for testing or custom input handling.
 // Options can be passed to configure the app (e.g., WithInputLatency, WithInlineHeight).
 func NewAppWithReader(reader EventReader, opts ...AppOption) (*App, error) {
-	// Create ANSITerminal from stdout/stdin
 	terminal, err := NewANSITerminal(os.Stdout, os.Stdin)
 	if err != nil {
 		return nil, err
 	}
 
-	// Enter raw mode
 	if err := terminal.EnterRawMode(); err != nil {
 		return nil, err
 	}
 
-	// Create empty FocusManager
-	focus := newFocusManager()
+	return initApp(terminal, reader, opts...)
+}
 
-	// Create app with defaults (options may override these)
-	// Note: buffer is created after options are applied to handle inline mode
+// NewAppWithTerminal creates an App with custom Terminal and EventReader
+// implementations. Useful for headless integration tests and custom backends.
+// If reader is nil, an empty MockEventReader is used.
+func NewAppWithTerminal(terminal Terminal, reader EventReader, opts ...AppOption) (*App, error) {
+	if terminal == nil {
+		return nil, fmt.Errorf("tui: nil terminal")
+	}
+	if reader == nil {
+		reader = NewMockEventReader()
+	}
+
+	if err := terminal.EnterRawMode(); err != nil {
+		return nil, err
+	}
+
+	return initApp(terminal, reader, opts...)
+}
+
+func initApp(terminal Terminal, reader EventReader, opts ...AppOption) (*App, error) {
 	app := &App{
 		terminal:       terminal,
 		reader:         reader,
-		focus:          focus,
+		focus:          newFocusManager(),
 		stopCh:         make(chan struct{}),
 		stopped:        false,
 		inputLatency:   InputLatencyBlocking,  // Default: block until input arrives
@@ -264,10 +193,8 @@ func NewAppWithReader(reader EventReader, opts ...AppOption) (*App, error) {
 	}
 	app.resetRootSession()
 
-	// Apply options (may modify defaults above, including inlineHeight)
 	for _, opt := range opts {
 		if err := opt(app); err != nil {
-			// Clean up on option error
 			reader.Close()
 			terminal.ExitRawMode()
 			return nil, err
@@ -281,7 +208,6 @@ func NewAppWithReader(reader EventReader, opts ...AppOption) (*App, error) {
 		app.mouseEnabled = !app.isInlineMode()
 	}
 
-	// Get terminal size
 	width, termHeight := terminal.Size()
 
 	// Set up screen mode BEFORE Kitty negotiation. The Kitty keyboard
@@ -289,12 +215,10 @@ func NewAppWithReader(reader EventReader, opts ...AppOption) (*App, error) {
 	// fresh stack, discarding any modes pushed on the primary screen.
 	app.setupInitialScreen(width, termHeight)
 
-	// Negotiate Kitty keyboard protocol unless legacy mode was requested
 	if !app.legacyKeyboard {
 		terminal.NegotiateKittyKeyboard()
 	}
 
-	// Create event channels and start background goroutines
 	app.inputEvents = make(chan Event, app.eventQueueSize)
 	app.updates = make(chan Event, app.eventQueueSize)
 	app.merged = make(chan Event, app.eventQueueSize)
@@ -302,14 +226,12 @@ func NewAppWithReader(reader EventReader, opts ...AppOption) (*App, error) {
 	app.startWatcherBridge()
 	app.startEventMerge()
 
-	// Apply terminal settings based on options
 	app.enableInputReporting()
 	terminal.HideCursor()
 
-	// Enable interrupt capability on the reader for SIGWINCH and shutdown wakeup
 	if interruptible, ok := reader.(InterruptibleReader); ok {
 		if err := interruptible.EnableInterrupt(); err != nil {
-			app.Stop() // Stop background goroutines (startWatcherBridge, startEventMerge)
+			app.Stop()
 			reader.Close()
 			app.disableInputReporting()
 			terminal.ShowCursor()
@@ -322,7 +244,6 @@ func NewAppWithReader(reader EventReader, opts ...AppOption) (*App, error) {
 		}
 	}
 
-	// Set pending root if provided via WithRoot* option.
 	if app.pendingRootApply != nil {
 		app.pendingRootApply(app)
 		app.pendingRootApply = nil
@@ -477,6 +398,11 @@ func (a *App) FocusNext() {
 // FocusPrev moves focus to the previous focusable element.
 func (a *App) FocusPrev() {
 	a.focus.Prev()
+}
+
+// SetFocus moves focus to the specified focusable element or mounted component.
+func (a *App) SetFocus(elem Focusable) {
+	a.focus.SetFocus(elem)
 }
 
 // BlurFocused blurs the currently focused element, leaving nothing focused.
