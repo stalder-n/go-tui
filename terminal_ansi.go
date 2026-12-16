@@ -282,6 +282,20 @@ func (t *ANSITerminal) DisableAltScroll() {
 	t.out.Write(t.esc.Bytes())
 }
 
+// EnableBracketedPaste enables bracketed paste mode.
+func (t *ANSITerminal) EnableBracketedPaste() {
+	t.esc.Reset()
+	t.esc.EnableBracketedPaste()
+	t.out.Write(t.esc.Bytes())
+}
+
+// DisableBracketedPaste disables bracketed paste mode.
+func (t *ANSITerminal) DisableBracketedPaste() {
+	t.esc.Reset()
+	t.esc.DisableBracketedPaste()
+	t.out.Write(t.esc.Bytes())
+}
+
 // EnableKittyKeyboard pushes Kitty keyboard protocol mode onto the terminal's
 // stack without querying. Use this on resume when the terminal is already known
 // to support the protocol.

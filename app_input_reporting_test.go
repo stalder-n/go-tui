@@ -69,6 +69,9 @@ func TestInputReporting(t *testing.T) {
 			}
 
 			app.enableInputReporting()
+			if !term.IsBracketedPasteEnabled() {
+				t.Error("after enable: bracketedPaste = false, want true")
+			}
 			if term.IsMouseEnabled() != tt.wantMouse {
 				t.Errorf("after enable: mouse = %v, want %v", term.IsMouseEnabled(), tt.wantMouse)
 			}
@@ -80,6 +83,9 @@ func TestInputReporting(t *testing.T) {
 			}
 
 			app.disableInputReporting()
+			if term.IsBracketedPasteEnabled() {
+				t.Error("after disable: bracketedPaste still enabled")
+			}
 			if term.IsMouseEnabled() {
 				t.Error("after disable: mouse still enabled")
 			}

@@ -235,6 +235,18 @@ func (e *escBuilder) DisableAltScroll() {
 	e.buf = append(e.buf, '?', '1', '0', '0', '7', 'l')
 }
 
+// EnableBracketedPaste enables bracketed paste mode (DEC private mode 2004).
+func (e *escBuilder) EnableBracketedPaste() {
+	e.writeCSI()
+	e.buf = append(e.buf, '?', '2', '0', '0', '4', 'h')
+}
+
+// DisableBracketedPaste disables bracketed paste mode (DEC private mode 2004).
+func (e *escBuilder) DisableBracketedPaste() {
+	e.writeCSI()
+	e.buf = append(e.buf, '?', '2', '0', '0', '4', 'l')
+}
+
 // KittyKeyboardPush pushes Kitty keyboard protocol mode onto the terminal's
 // keyboard mode stack. flags=1 enables key disambiguation.
 // Sequence: CSI > flags u

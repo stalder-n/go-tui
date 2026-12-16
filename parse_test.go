@@ -1,6 +1,10 @@
 package tui
 
-import "testing"
+import (
+	"bytes"
+	"strings"
+	"testing"
+)
 
 func TestParseInput_PrintableCharacters(t *testing.T) {
 	type tc struct {
@@ -308,11 +312,21 @@ func TestParseInput_AltCombinations(t *testing.T) {
 	}
 
 	tests := map[string]tc{
-		"alt+a": {input: []byte("\x1ba"), expected: KeyEvent{Key: KeyRune, Rune: 'a', Mod: ModAlt}},
-		"alt+z": {input: []byte("\x1bz"), expected: KeyEvent{Key: KeyRune, Rune: 'z', Mod: ModAlt}},
-		"alt+A": {input: []byte("\x1bA"), expected: KeyEvent{Key: KeyRune, Rune: 'A', Mod: ModAlt}},
-		"alt+1": {input: []byte("\x1b1"), expected: KeyEvent{Key: KeyRune, Rune: '1', Mod: ModAlt}},
-		"alt+ ": {input: []byte("\x1b "), expected: KeyEvent{Key: KeyRune, Rune: ' ', Mod: ModAlt}},
+		"alt+a":         {input: []byte("\x1ba"), expected: KeyEvent{Key: KeyRune, Rune: 'a', Mod: ModAlt}},
+		"alt+z":         {input: []byte("\x1bz"), expected: KeyEvent{Key: KeyRune, Rune: 'z', Mod: ModAlt}},
+		"alt+A":         {input: []byte("\x1bA"), expected: KeyEvent{Key: KeyRune, Rune: 'A', Mod: ModAlt}},
+		"alt+1":         {input: []byte("\x1b1"), expected: KeyEvent{Key: KeyRune, Rune: '1', Mod: ModAlt}},
+		"alt+ ":         {input: []byte("\x1b "), expected: KeyEvent{Key: KeyRune, Rune: ' ', Mod: ModAlt}},
+		"alt+enter CR":  {input: []byte("\x1b\r"), expected: KeyEvent{Key: KeyEnter, Mod: ModAlt}},
+		"alt+enter LF":  {input: []byte("\x1b\n"), expected: KeyEvent{Key: KeyEnter, Mod: ModAlt}},
+		"alt+bs DEL":    {input: []byte("\x1b\x7f"), expected: KeyEvent{Key: KeyBackspace, Mod: ModAlt}},
+		"alt+bs BS":     {input: []byte("\x1b\x08"), expected: KeyEvent{Key: KeyBackspace, Mod: ModAlt}},
+		"alt+tab":       {input: []byte("\x1b\t"), expected: KeyEvent{Key: KeyTab, Mod: ModAlt}},
+		"alt+shift+tab": {input: []byte("\x1b[1;3Z"), expected: KeyEvent{Key: KeyTab, Mod: ModAlt | ModShift}},
+		"kitty subparam": {
+			input:    []byte("\x1b[13:1;2u"),
+			expected: KeyEvent{Key: KeyEnter, Mod: ModShift},
+		},
 	}
 
 	for name, tt := range tests {
@@ -624,5 +638,77 @@ func TestParseSS3(t *testing.T) {
 				t.Errorf("parseSS3('%c') = %v, want %v", tt.input, got, tt.expected)
 			}
 		})
+	}
+}
+
+func TestParseInput_BracketedPaste(t *testing.T) {
+	type tc struct {
+		input []byte
+		want  []Event
+	}
+
+	tests := map[string]tc{
+		"single paste": {
+			input: []byte("\x1b[200~hello world\x1b[201~"),
+			want:  []Event{PasteEvent{Text: "hello world"}},
+		},
+		"normalizes crlf and cr": {
+			input: []byte("\x1b[200~a\r\nb\rc\nd\x1b[201~"),
+			want:  []Event{PasteEvent{Text: "a\nb\nc\nd"}},
+		},
+		"paste with partial end prefix inside": {
+			input: []byte("\x1b[200~foo\x1b[20bar\x1b[201~"),
+			want:  []Event{PasteEvent{Text: "foo\x1b[20bar"}},
+		},
+		"keys before and after paste": {
+			input: []byte("x\x1b[200~pasted\x1b[201~\r"),
+			want: []Event{
+				KeyEvent{Key: KeyRune, Rune: 'x'},
+				PasteEvent{Text: "pasted"},
+				KeyEvent{Key: KeyEnter},
+			},
+		},
+		"stray paste end ignored": {
+			input: []byte("\x1b[201~a"),
+			want:  []Event{KeyEvent{Key: KeyRune, Rune: 'a'}},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			got := parseInput(tt.input)
+			if len(got) != len(tt.want) {
+				t.Fatalf("got %d events %+v, want %d %+v", len(got), got, len(tt.want), tt.want)
+			}
+			for i := range tt.want {
+				if got[i] != tt.want[i] {
+					t.Errorf("event[%d] = %#v, want %#v", i, got[i], tt.want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestInputParser_PasteCapStillTerminates(t *testing.T) {
+	var p inputParser
+	var buf bytes.Buffer
+	buf.WriteString(pasteStartSeq)
+	buf.WriteString(strings.Repeat("a", maxPasteBytes+32))
+	buf.WriteString(pasteEndSeq)
+	buf.WriteString("x")
+
+	got := p.Feed(buf.Bytes())
+	if len(got) != 2 {
+		t.Fatalf("got %d events, want 2 (PasteEvent + KeyEvent)", len(got))
+	}
+	pe, ok := got[0].(PasteEvent)
+	if !ok {
+		t.Fatalf("got[0] = %T, want PasteEvent", got[0])
+	}
+	if len(pe.Text) != maxPasteBytes {
+		t.Errorf("len(pe.Text) = %d, want %d", len(pe.Text), maxPasteBytes)
+	}
+	if ke, ok := got[1].(KeyEvent); !ok || ke.Key != KeyRune || ke.Rune != 'x' {
+		t.Errorf("got[1] = %#v, want KeyRune 'x'", got[1])
 	}
 }
