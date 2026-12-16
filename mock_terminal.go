@@ -7,17 +7,18 @@ import (
 // MockTerminal is a mock implementation of Terminal for testing.
 // It captures all operations and maintains an internal buffer for verification.
 type MockTerminal struct {
-	width, height int
-	cells         []Cell
-	cursorX       int
-	cursorY       int
-	cursorHidden  bool
-	inRawMode     bool
-	inAltScreen   bool
-	mouseEnabled  bool
-	mouseMotion   bool
-	altScroll     bool
-	caps          Capabilities
+	width, height  int
+	cells          []Cell
+	cursorX        int
+	cursorY        int
+	cursorHidden   bool
+	inRawMode      bool
+	inAltScreen    bool
+	mouseEnabled   bool
+	mouseMotion    bool
+	altScroll      bool
+	bracketedPaste bool
+	caps           Capabilities
 
 	// Transition counters for testing screen mode switches
 	altScreenEnterCount int
@@ -173,6 +174,21 @@ func (m *MockTerminal) IsAltScrollEnabled() bool {
 	return m.altScroll
 }
 
+// EnableBracketedPaste simulates enabling bracketed paste mode.
+func (m *MockTerminal) EnableBracketedPaste() {
+	m.bracketedPaste = true
+}
+
+// DisableBracketedPaste simulates disabling bracketed paste mode.
+func (m *MockTerminal) DisableBracketedPaste() {
+	m.bracketedPaste = false
+}
+
+// IsBracketedPasteEnabled returns whether bracketed paste mode is enabled.
+func (m *MockTerminal) IsBracketedPasteEnabled() bool {
+	return m.bracketedPaste
+}
+
 // NegotiateKittyKeyboard is a no-op for the mock terminal.
 func (m *MockTerminal) NegotiateKittyKeyboard() bool {
 	return false
@@ -318,6 +334,7 @@ func (m *MockTerminal) Reset() {
 	m.inAltScreen = false
 	m.mouseEnabled = false
 	m.mouseMotion = false
+	m.bracketedPaste = false
 	m.altScreenEnterCount = 0
 	m.altScreenExitCount = 0
 }

@@ -18,8 +18,10 @@ var (
 )
 
 const (
-	infiniteWait   = 0xFFFFFFFF
-	maxRecordsRead = 64
+	infiniteWait      = 0xFFFFFFFF
+	maxRecordsRead    = 64
+	maxBatchRecords   = 4096
+	winFollowupWaitMs = 10
 )
 
 type coord struct {
@@ -98,10 +100,11 @@ func consoleViewportSize() (width, height int, ok bool) {
 // INPUT_RECORDs from the console input handle. Resize, key, and mouse events
 // are decoded directly without going through parseInput.
 type stdinReader struct {
-	handle    windows.Handle
-	interrupt windows.Handle
-	pending   []Event
-	paused    atomic.Bool
+	handle     windows.Handle
+	interrupt  windows.Handle
+	keyDecoder winKeyDecoder
+	pending    []Event
+	paused     atomic.Bool
 
 	// Latched button state from the last MOUSE_EVENT_RECORD. Diffing against
 	// the previous record yields press/release; non-zero state during a
@@ -152,51 +155,91 @@ func (r *stdinReader) PollEvent(timeout time.Duration) (Event, bool) {
 		return ev, true
 	}
 
-	handles := []windows.Handle{r.handle}
-	if r.interrupt != 0 {
-		handles = append(handles, r.interrupt)
+	var deadline time.Time
+	hasDeadline := timeout >= 0
+	if hasDeadline {
+		deadline = time.Now().Add(timeout)
 	}
 
-	waited, err := windows.WaitForMultipleObjects(handles, false, timeoutToMs(timeout))
-	if err != nil {
-		return nil, false
-	}
-	switch waited {
-	case uint32(windows.WAIT_TIMEOUT):
-		return nil, false
-	case windows.WAIT_OBJECT_0:
-		// stdin signaled; fall through to read records.
-	case windows.WAIT_OBJECT_0 + 1:
-		// Interrupt fired. Reset for next interrupt.
-		_ = windows.ResetEvent(r.interrupt)
-		return nil, false
-	default:
-		return nil, false
+	for !r.paused.Load() {
+		wait := timeout
+		if hasDeadline {
+			wait = max(time.Until(deadline), 0)
+		}
+		waitMs := timeoutToMs(wait)
+		if r.keyDecoder.HasPendingPrefix() {
+			if !hasDeadline || winFollowupWaitMs < waitMs {
+				waitMs = winFollowupWaitMs
+			}
+		}
+
+		handles := []windows.Handle{r.handle}
+		if r.interrupt != 0 {
+			handles = append(handles, r.interrupt)
+		}
+
+		waited, err := windows.WaitForMultipleObjects(handles, false, waitMs)
+		if err != nil {
+			return nil, false
+		}
+		switch waited {
+		case uint32(windows.WAIT_TIMEOUT):
+			if r.keyDecoder.HasPendingPrefix() {
+				r.pending = append(r.pending, r.keyDecoder.FlushPrefix()...)
+				if len(r.pending) > 0 {
+					ev := r.pending[0]
+					r.pending = r.pending[1:]
+					return ev, true
+				}
+			}
+			if !hasDeadline && r.keyDecoder.HasPendingPrefix() {
+				continue
+			}
+			return nil, false
+		case windows.WAIT_OBJECT_0:
+			// stdin signaled; fall through to drain available records.
+		case windows.WAIT_OBJECT_0 + 1:
+			_ = windows.ResetEvent(r.interrupt)
+			return nil, false
+		default:
+			return nil, false
+		}
+
+		totalRead := 0
+		for totalRead < maxBatchRecords {
+			var available uint32
+			if err := windows.GetNumberOfConsoleInputEvents(r.handle, &available); err != nil || available == 0 {
+				break
+			}
+			if available > maxRecordsRead {
+				available = maxRecordsRead
+			}
+			recs := make([]inputRecord, available)
+			n, err := readConsoleInputW(r.handle, recs)
+			if err != nil || n == 0 {
+				break
+			}
+			for i := range n {
+				r.decodeRecord(&recs[i])
+			}
+			totalRead += n
+			if uint32(n) < available {
+				break
+			}
+		}
+
+		r.pending = append(r.pending, r.keyDecoder.FinishBatch()...)
+		if len(r.pending) > 0 {
+			ev := r.pending[0]
+			r.pending = r.pending[1:]
+			return ev, true
+		}
+		if !r.keyDecoder.HasPendingPrefix() && hasDeadline && time.Now().After(deadline) {
+			return nil, false
+		}
 	}
 
-	// Drain however many records are queued, capped to avoid unbounded reads.
-	var available uint32
-	if err := windows.GetNumberOfConsoleInputEvents(r.handle, &available); err != nil || available == 0 {
-		return nil, false
-	}
-	if available > maxRecordsRead {
-		available = maxRecordsRead
-	}
-	recs := make([]inputRecord, available)
-	n, err := readConsoleInputW(r.handle, recs)
-	if err != nil || n == 0 {
-		return nil, false
-	}
-	for i := range n {
-		r.decodeRecord(&recs[i])
-	}
-
-	if len(r.pending) == 0 {
-		return nil, false
-	}
-	ev := r.pending[0]
-	r.pending = r.pending[1:]
-	return ev, true
+	return nil, false
 }
 
 func (r *stdinReader) Close() error {
@@ -253,18 +296,19 @@ func (r *stdinReader) decodeRecord(rec *inputRecord) {
 		if kev.keyDown == 0 {
 			return
 		}
-		repeats := max(1, int(kev.repeatCount))
-		ev, ok := translateKeyEvent(kev)
-		if !ok {
-			return
-		}
-		for range repeats {
-			r.pending = append(r.pending, ev)
-		}
+		mappedKey, hasMapped := vkToKey(kev.virtualKeyCode)
+		r.keyDecoder.FeedKey(winKeyRecord{
+			repeatCount: kev.repeatCount,
+			virtualKey:  kev.virtualKeyCode,
+			unicodeChar: kev.unicodeChar,
+			mod:         windowsKeyMod(kev.controlKeyState),
+			mappedKey:   mappedKey,
+			hasMapped:   hasMapped,
+		})
 	case windows.MOUSE_EVENT:
 		mev := (*mouseEventRecord)(unsafe.Pointer(&rec.data))
 		if ev, ok := r.translateMouseEvent(mev); ok {
-			r.pending = append(r.pending, ev)
+			r.keyDecoder.FeedNonKey(ev)
 		}
 	case windows.WINDOW_BUFFER_SIZE_EVENT:
 		// dwSize on the record reports the *buffer* dimensions, which on
@@ -272,55 +316,17 @@ func (r *stdinReader) decodeRecord(rec *inputRecord) {
 		// viewport rect from the screen buffer info to get the true visible
 		// area, matching terminal_windows.go's getTerminalSize.
 		if w, h, ok := consoleViewportSize(); ok {
-			r.pending = append(r.pending, ResizeEvent{Width: w, Height: h})
+			r.keyDecoder.FeedNonKey(ResizeEvent{Width: w, Height: h})
 		} else {
 			// Fall back to dwSize if the syscall fails. Better an approximate
 			// resize event than none at all.
 			wev := (*windowBufferSizeRecord)(unsafe.Pointer(&rec.data))
-			r.pending = append(r.pending, ResizeEvent{
+			r.keyDecoder.FeedNonKey(ResizeEvent{
 				Width:  int(wev.size.X),
 				Height: int(wev.size.Y),
 			})
 		}
 	}
-}
-
-// translateKeyEvent converts a KEY_EVENT_RECORD into a tui.KeyEvent, matching
-// the legacy-protocol normalization used by parseInput on Unix where possible.
-func translateKeyEvent(kev *keyEventRecord) (KeyEvent, bool) {
-	mod := windowsKeyMod(kev.controlKeyState)
-
-	if k, ok := vkToKey(kev.virtualKeyCode); ok {
-		return KeyEvent{Key: k, Mod: mod}, true
-	}
-
-	r := rune(kev.unicodeChar)
-	if r == 0 {
-		// Pure modifier-only key event (Shift, Ctrl alone, etc.). Drop it.
-		return KeyEvent{}, false
-	}
-
-	// Control bytes: normalize 0x01..0x1A to KeyRune 'a'..'z' with ModCtrl so
-	// app-level handlers can use Rune('a').Ctrl() the same way they do on Unix.
-	if r > 0 && r < 0x20 {
-		switch r {
-		case 0x08:
-			return KeyEvent{Key: KeyBackspace, Mod: mod &^ ModCtrl}, true
-		case 0x09:
-			return KeyEvent{Key: KeyTab, Mod: mod &^ ModCtrl}, true
-		case 0x0d:
-			return KeyEvent{Key: KeyEnter, Mod: mod &^ ModCtrl}, true
-		case 0x1b:
-			return KeyEvent{Key: KeyEscape, Mod: mod &^ ModCtrl}, true
-		}
-		return KeyEvent{Key: KeyRune, Rune: rune('a' + r - 1), Mod: mod | ModCtrl}, true
-	}
-	if r == 0x7f {
-		return KeyEvent{Key: KeyBackspace, Mod: mod}, true
-	}
-	// Printable rune. The character itself already encodes the Shift state
-	// ('A' vs 'a'), so drop ModShift to match the Unix behavior.
-	return KeyEvent{Key: KeyRune, Rune: r, Mod: mod &^ ModShift}, true
 }
 
 func vkToKey(vk uint16) (Key, bool) {

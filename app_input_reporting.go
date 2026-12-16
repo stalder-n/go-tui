@@ -14,16 +14,27 @@ type mouseMotionReader interface {
 	setMouseMotion(enabled bool)
 }
 
+// bracketedPasteTerminal is an optional Terminal capability for DECSET 2004.
+type bracketedPasteTerminal interface {
+	EnableBracketedPaste()
+	DisableBracketedPaste()
+}
+
 // enableInputReporting turns on the input-reporting mode appropriate for the
-// run. With mouse enabled we report mouse events (clicks, wheel). With mouse
-// disabled in full-screen mode we instead enable alternate-scroll, so the mouse
-// wheel still scrolls (the terminal translates wheel notches into cursor keys)
-// while native text selection and OSC 8 link clicking keep working. Inline mode
-// with mouse off enables neither: there is no alternate screen for the terminal
-// to gate alternate-scroll on, and we leave the wheel to the host terminal so
-// scrollback stays usable. Dynamic alternate-screen overlays are left alone too;
-// alternate-scroll tracks the base full-screen mode only.
+// run. Bracketed paste is enabled unconditionally so pasted text is delivered as
+// a single PasteEvent instead of firing line-by-line KeyEnter events. With
+// mouse enabled we report mouse events (clicks, wheel). With mouse disabled in
+// full-screen mode we instead enable alternate-scroll, so the mouse wheel still
+// scrolls (the terminal translates wheel notches into cursor keys) while native
+// text selection and OSC 8 link clicking keep working. Inline mode with mouse
+// off enables neither mouse nor alternate-scroll: there is no alternate screen
+// for the terminal to gate alternate-scroll on, and we leave the wheel to the
+// host terminal so scrollback stays usable. Dynamic alternate-screen overlays
+// are left alone too; alternate-scroll tracks the base full-screen mode only.
 func (a *App) enableInputReporting() {
+	if bp, ok := a.terminal.(bracketedPasteTerminal); ok {
+		bp.EnableBracketedPaste()
+	}
 	if a.mouseEnabled {
 		a.terminal.EnableMouse()
 		if a.mouseMotion {
@@ -39,6 +50,9 @@ func (a *App) enableInputReporting() {
 // disableInputReporting undoes enableInputReporting, matching the same mode
 // selection so we only disable what we turned on.
 func (a *App) disableInputReporting() {
+	if bp, ok := a.terminal.(bracketedPasteTerminal); ok {
+		bp.DisableBracketedPaste()
+	}
 	if a.mouseEnabled {
 		if a.mouseMotion {
 			a.setMouseMotion(false)

@@ -130,3 +130,16 @@ type UpdateEvent struct {
 }
 
 func (UpdateEvent) isEvent() {}
+
+// PasteEvent represents text pasted via bracketed paste mode (DECSET 2004)
+// or burst-paste detection. Line endings are normalized to '\n'.
+type PasteEvent struct {
+	Text string
+
+	app *App
+}
+
+// App returns the App that dispatched this event.
+func (e PasteEvent) App() *App { return e.app }
+
+func (PasteEvent) isEvent() {}

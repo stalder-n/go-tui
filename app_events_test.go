@@ -252,3 +252,103 @@ func TestApp_SetRoot_StopsPreviousRootWatchers(t *testing.T) {
 		t.Fatal("expected previous root watcher to be stopped")
 	}
 }
+
+type pasteSpyComponent struct {
+	name      string
+	focusable bool
+	focused   bool
+	consume   bool
+	received  []string
+	children  []Component
+	el        *Element
+}
+
+func (p *pasteSpyComponent) Render(app *App) *Element {
+	opts := []Option{}
+	if p.focusable {
+		opts = append(opts, WithFocusable(true))
+	}
+	root := New(opts...)
+	for _, c := range p.children {
+		root.AddChild(app.MountInstance(p, c, c))
+	}
+	p.el = root
+	return root
+}
+
+func (p *pasteSpyComponent) IsFocused() bool {
+	return p.focused
+}
+
+func (p *pasteSpyComponent) HandlePaste(pe PasteEvent) bool {
+	p.received = append(p.received, pe.Text)
+	return p.consume
+}
+
+func TestApp_DispatchPaste(t *testing.T) {
+	t.Run("routes to focused component before broadcast", func(t *testing.T) {
+		app := &App{
+			focus:        newFocusManager(),
+			buffer:       NewBuffer(80, 24),
+			watcherQueue: make(chan func(), 16),
+			stopCh:       make(chan struct{}),
+			mounts:       newMountState(),
+		}
+		defer close(app.stopCh)
+
+		first := &pasteSpyComponent{name: "first", focusable: true, consume: true}
+		second := &pasteSpyComponent{name: "second", focusable: true, consume: true}
+		root := &pasteSpyComponent{name: "root", children: []Component{first, second}}
+		app.SetRootComponent(root)
+		app.FocusNext()
+		app.FocusNext()
+		second.focused = true
+
+		if !app.Dispatch(PasteEvent{Text: "hello"}) {
+			t.Fatal("Dispatch(PasteEvent) returned false, want true")
+		}
+		if len(first.received) != 0 {
+			t.Errorf("unfocused first received %v, want none", first.received)
+		}
+		if len(second.received) != 1 || second.received[0] != "hello" {
+			t.Errorf("focused second received %v, want [hello]", second.received)
+		}
+	})
+
+	t.Run("skips unfocused focusQuerier and respects modal scope", func(t *testing.T) {
+		app := &App{
+			focus:        newFocusManager(),
+			buffer:       NewBuffer(80, 24),
+			watcherQueue: make(chan func(), 16),
+			stopCh:       make(chan struct{}),
+			mounts:       newMountState(),
+		}
+		defer close(app.stopCh)
+
+		outside := &pasteSpyComponent{name: "outside", focusable: true, focused: true, consume: true}
+		inside := &pasteSpyComponent{name: "inside", focusable: true, focused: true, consume: true}
+
+		modalBox := New(WithFocusable(true))
+		modalChild := app.MountInstance(nil, "inside", inside)
+		modalBox.AddChild(modalChild)
+
+		outsideEl := app.MountInstance(nil, "outside", outside)
+		tree := New()
+		tree.AddChild(outsideEl, modalBox)
+		app.SetRoot(tree)
+
+		// Trap focus to modalBox while outside was previously focused.
+		app.focus.SetFocus(outsideEl)
+		app.focus.ScopeTo(modalBox)
+
+		if app.Dispatch(PasteEvent{Text: "scoped"}) != true {
+			t.Fatal("expected paste inside modal scope to be consumed")
+		}
+		if len(outside.received) != 0 {
+			t.Errorf("outside modal received %v, want none", outside.received)
+		}
+		if len(inside.received) != 1 || inside.received[0] != "scoped" {
+			t.Errorf("inside modal received %v, want [scoped]", inside.received)
+		}
+	})
+}

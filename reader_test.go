@@ -343,137 +343,118 @@ func TestStdinReader_PollEventEscapeSequence(t *testing.T) {
 	}
 }
 
-func TestFindIncompleteUTF8Suffix(t *testing.T) {
+func TestInputParser_SplitBoundaries(t *testing.T) {
 	type tc struct {
-		input    []byte
-		expected []byte
+		chunks [][]byte
+		want   []Event
 	}
 
 	tests := map[string]tc{
-		"empty": {
-			input:    []byte{},
-			expected: nil,
+		"split CSI arrow across reads": {
+			chunks: [][]byte{[]byte("\x1b["), []byte("A")},
+			want:   []Event{KeyEvent{Key: KeyUp}},
 		},
-		"ascii only": {
-			input:    []byte("hello"),
-			expected: nil,
+		"split ESC then [A": {
+			chunks: [][]byte{{0x1b}, []byte("[A")},
+			want:   []Event{KeyEvent{Key: KeyUp}},
 		},
-		"complete utf8 2 byte": {
-			input:    []byte{0xc3, 0xa9}, // é
-			expected: nil,
+		"split SGR mouse sequence": {
+			chunks: [][]byte{[]byte("\x1b[<65;1"), []byte("2;34M")},
+			want:   []Event{MouseEvent{Button: MouseWheelDown, Action: MousePress, X: 11, Y: 33}},
 		},
-		"incomplete utf8 2 byte start": {
-			input:    []byte{0xc3}, // Start of 2-byte sequence
-			expected: []byte{0xc3},
+		"split SS3 sequence": {
+			chunks: [][]byte{[]byte("\x1bO"), []byte("P")},
+			want:   []Event{KeyEvent{Key: KeyF1}},
 		},
-		"complete utf8 3 byte": {
-			input:    []byte{0xe2, 0x9c, 0x93}, // ✓
-			expected: nil,
+		"split UTF-8 2-byte rune": {
+			chunks: [][]byte{{'a', 0xc3}, {0xa9}},
+			want:   []Event{KeyEvent{Key: KeyRune, Rune: 'a'}, KeyEvent{Key: KeyRune, Rune: 'é'}},
 		},
-		"incomplete utf8 3 byte 1 missing": {
-			input:    []byte{0xe2, 0x9c}, // Missing last byte
-			expected: []byte{0xe2, 0x9c},
+		"split UTF-8 4-byte emoji": {
+			chunks: [][]byte{{0xf0, 0x9f}, {0x98, 0x80}},
+			want:   []Event{KeyEvent{Key: KeyRune, Rune: '😀'}},
 		},
-		"incomplete utf8 3 byte 2 missing": {
-			input:    []byte{0xe2}, // Missing 2 bytes
-			expected: []byte{0xe2},
-		},
-		"complete utf8 4 byte": {
-			input:    []byte{0xf0, 0x9f, 0x98, 0x80}, // 😀
-			expected: nil,
-		},
-		"incomplete utf8 4 byte 1 missing": {
-			input:    []byte{0xf0, 0x9f, 0x98}, // Missing last byte
-			expected: []byte{0xf0, 0x9f, 0x98},
-		},
-		"ascii followed by incomplete utf8": {
-			input:    []byte{'a', 'b', 0xc3},
-			expected: []byte{0xc3},
+		"alt+enter split after ESC": {
+			chunks: [][]byte{{0x1b}, {'\r'}},
+			want:   []Event{KeyEvent{Key: KeyEnter, Mod: ModAlt}},
 		},
 	}
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			result := findIncompleteUTF8Suffix(tt.input)
-			if len(result) != len(tt.expected) {
-				t.Errorf("findIncompleteUTF8Suffix(%v) = %v, want %v", tt.input, result, tt.expected)
-				return
+			var p inputParser
+			var got []Event
+			for _, chunk := range tt.chunks {
+				got = append(got, p.Feed(chunk)...)
 			}
-			for i := range result {
-				if result[i] != tt.expected[i] {
-					t.Errorf("findIncompleteUTF8Suffix(%v) = %v, want %v", tt.input, result, tt.expected)
-					return
+			got = append(got, p.Flush()...)
+			if len(got) != len(tt.want) {
+				t.Fatalf("got %d events %+v, want %d %+v", len(got), got, len(tt.want), tt.want)
+			}
+			for i := range tt.want {
+				if got[i] != tt.want[i] {
+					t.Errorf("event[%d] = %#v, want %#v", i, got[i], tt.want[i])
 				}
 			}
 		})
 	}
 }
 
-func TestParseInputWithRemainder(t *testing.T) {
-	type tc struct {
-		input          []byte
-		expectedEvents int
-		expectedRemain int
+func TestStdinReader_SplitCSIAndLoneEscTimeout(t *testing.T) {
+	reader, w := newPipeStdinReader(t)
+
+	// Standalone partial CSI arrives first, followed shortly by its final byte.
+	if _, err := w.Write([]byte("\x1b[")); err != nil {
+		t.Fatalf("Write() error = %v", err)
+	}
+	go func() {
+		time.Sleep(5 * time.Millisecond)
+		_, _ = w.Write([]byte("C"))
+	}()
+
+	ev, ok := reader.PollEvent(200 * time.Millisecond)
+	if !ok {
+		t.Fatal("PollEvent() returned false for split CSI")
+	}
+	if ke, isKey := ev.(KeyEvent); !isKey || ke.Key != KeyRight {
+		t.Fatalf("got %#v, want KeyEvent{Key: KeyRight}", ev)
 	}
 
-	tests := map[string]tc{
-		"complete input": {
-			input:          []byte("abc"),
-			expectedEvents: 3,
-			expectedRemain: 0,
-		},
-		"with incomplete utf8": {
-			input:          []byte{'a', 0xc3}, // 'a' followed by incomplete 2-byte
-			expectedEvents: 1,
-			expectedRemain: 1,
-		},
-		"only incomplete utf8": {
-			input:          []byte{0xe2, 0x9c}, // incomplete 3-byte
-			expectedEvents: 0,
-			expectedRemain: 2,
-		},
-		// Escape sequence buffering tests
-		"lone ESC not buffered": {
-			input:          []byte{0x1b}, // Just ESC - should emit as KeyEscape
-			expectedEvents: 1,
-			expectedRemain: 0,
-		},
-		"ESC after other chars buffered": {
-			input:          []byte{'a', 'b', 0x1b}, // "ab" then ESC - ESC should be buffered
-			expectedEvents: 2,
-			expectedRemain: 1,
-		},
-		"incomplete CSI after chars buffered": {
-			input:          []byte{'a', 0x1b, '['}, // "a" then "ESC[" - incomplete CSI buffered
-			expectedEvents: 1,
-			expectedRemain: 2,
-		},
-		"incomplete SGR mouse after chars buffered": {
-			input:          []byte{'a', 0x1b, '[', '<', '6', '5'}, // "a" then partial mouse seq
-			expectedEvents: 1,
-			expectedRemain: 5,
-		},
-		"complete SGR mouse not buffered": {
-			input:          []byte{0x1b, '[', '<', '6', '5', ';', '1', ';', '1', 'M'}, // Complete mouse event
-			expectedEvents: 1,
-			expectedRemain: 0,
-		},
-		"chars then complete mouse not buffered": {
-			input:          []byte{'a', 0x1b, '[', '<', '6', '5', ';', '1', ';', '1', 'M'}, // "a" + complete mouse
-			expectedEvents: 2,
-			expectedRemain: 0,
-		},
+	// Lone ESC flushes as KeyEscape after follow-up timeout even with blocking poll.
+	if _, err := w.Write([]byte{0x1b}); err != nil {
+		t.Fatalf("Write() error = %v", err)
 	}
+	ev, ok = reader.PollEvent(-1)
+	if !ok {
+		t.Fatal("PollEvent(-1) returned false for lone ESC")
+	}
+	if ke, isKey := ev.(KeyEvent); !isKey || ke.Key != KeyEscape {
+		t.Fatalf("got %#v, want KeyEvent{Key: KeyEscape}", ev)
+	}
+}
 
-	for name, tt := range tests {
-		t.Run(name, func(t *testing.T) {
-			events, remaining := parseInputWithRemainder(tt.input)
-			if len(events) != tt.expectedEvents {
-				t.Errorf("parseInputWithRemainder(%v) events count = %d, want %d", tt.input, len(events), tt.expectedEvents)
-			}
-			if len(remaining) != tt.expectedRemain {
-				t.Errorf("parseInputWithRemainder(%v) remaining count = %d, want %d", tt.input, len(remaining), tt.expectedRemain)
-			}
-		})
+func TestStdinReader_SplitBracketedPaste(t *testing.T) {
+	reader, w := newPipeStdinReader(t)
+
+	payload := "\x1b[200~line1\r\nline2\rline3\x1b[201~"
+	go func() {
+		for off := 0; off < len(payload); off += 7 {
+			end := min(off+7, len(payload))
+			_, _ = w.Write([]byte(payload[off:end]))
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	ev, ok := reader.PollEvent(500 * time.Millisecond)
+	if !ok {
+		t.Fatal("PollEvent() returned false for split bracketed paste")
+	}
+	pe, isPaste := ev.(PasteEvent)
+	if !isPaste {
+		t.Fatalf("got %T (%#v), want PasteEvent", ev, ev)
+	}
+	want := "line1\nline2\nline3"
+	if pe.Text != want {
+		t.Errorf("PasteEvent.Text = %q, want %q", pe.Text, want)
 	}
 }

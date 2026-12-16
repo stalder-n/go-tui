@@ -17,6 +17,10 @@ func (a *App) Dispatch(event Event) bool {
 		}
 		return true
 
+	case PasteEvent:
+		e.app = a
+		return a.dispatchPaste(e)
+
 	case KeyEvent:
 		e.app = a
 		// Component model path: use broadcast dispatch table.
@@ -114,6 +118,63 @@ func (a *App) focusAt(x, y int) {
 			return
 		}
 	}
+}
+
+// dispatchPaste routes a PasteEvent to the focused element/component chain first
+// (respecting modal focus scope), then to active in-scope PasteListener components.
+func (a *App) dispatchPaste(pe PasteEvent) bool {
+	var checked []Component
+	if focused := a.focus.Focused(); focused != nil {
+		el, isElem := focused.(*Element)
+		if !isElem || a.focus.isInScope(el) {
+			if a.focus.Dispatch(pe) {
+				return true
+			}
+			if isElem {
+				for cur := el; cur != nil; cur = cur.parent {
+					if cur.component != nil {
+						if pl, ok := cur.component.(PasteListener); ok {
+							if pl.HandlePaste(pe) {
+								return true
+							}
+							checked = append(checked, cur.component)
+						}
+					}
+					if a.focus.scope != nil && cur == a.focus.scope {
+						break
+					}
+				}
+			}
+		}
+	}
+
+	consumed := false
+	walkFn := func(comp Component) {
+		if consumed {
+			return
+		}
+		for _, seen := range checked {
+			if sameInstance(seen, comp) {
+				return
+			}
+		}
+		pl, ok := comp.(PasteListener)
+		if !ok {
+			return
+		}
+		if fq, ok := comp.(focusQuerier); ok && !fq.IsFocused() {
+			return
+		}
+		if pl.HandlePaste(pe) {
+			consumed = true
+		}
+	}
+	if a.focus.scope != nil {
+		walkComponents(nil, a.focus.scope, walkFn)
+	} else {
+		walkComponents(a.rootComponent, a.root, walkFn)
+	}
+	return consumed
 }
 
 // dispatchMouseToComponents walks the component tree and dispatches a mouse

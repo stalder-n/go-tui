@@ -1,93 +1,94 @@
 package tui
 
 import (
+	"bytes"
 	"fmt"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/grindlemire/go-tui/internal/debug"
 )
 
-// parseInput parses buffered bytes into events.
-// Handles:
-// - Single printable characters -> KeyEvent{Key: KeyRune, Rune: r}
-// - Control characters (0x00-0x1F) -> appropriate KeyEvent
-// - CSI sequences (\x1b[...) -> Arrow keys, function keys with modifiers
-// - SS3 sequences (\x1bO...) -> Some function keys
-// - Alt+key: \x1b + printable -> KeyRune with ModAlt
-func parseInput(data []byte) []Event {
+const (
+	maxPartial    = 64
+	maxPasteBytes = 4 << 20
+	pasteStartSeq = "\x1b[200~"
+	pasteEndSeq   = "\x1b[201~"
+)
+
+// normalizePasteText converts CRLF and bare CR line endings to LF.
+func normalizePasteText(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return strings.ReplaceAll(s, "\r", "\n")
+}
+
+func normalizePasteBytes(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	return normalizePasteText(string(b))
+}
+
+// inputParser is a stateful byte-stream parser that preserves incomplete
+// escape sequences, UTF-8 prefixes, and bracketed paste payloads across read
+// boundaries.
+type inputParser struct {
+	inPaste    bool
+	pasteBuf   []byte
+	pasteMatch int
+	partial    []byte
+}
+
+func (p *inputParser) hasLoneEsc() bool {
+	return !p.inPaste && len(p.partial) == 1 && p.partial[0] == 0x1b
+}
+
+func (p *inputParser) stashPartial(b []byte) {
+	p.partial = append(p.partial[:0], b...)
+}
+
+// Feed parses a chunk of terminal bytes, returning any complete events and
+// buffering trailing incomplete sequences or active paste payloads for later chunks.
+func (p *inputParser) Feed(data []byte) []Event {
 	debug.Topic("keys", "parseInput: raw bytes (%d): %v", len(data), formatBytes(data))
+	if len(data) == 0 {
+		return nil
+	}
+
+	if len(p.partial) > 0 {
+		combined := make([]byte, 0, len(p.partial)+len(data))
+		combined = append(combined, p.partial...)
+		combined = append(combined, data...)
+		p.partial = p.partial[:0]
+		data = combined
+	}
+
 	var events []Event
 	i := 0
-
 	for i < len(data) {
-		b := data[i]
-
-		// Check for escape sequence
-		if b == 0x1b {
-			// Look ahead to determine sequence type
-			if i+1 >= len(data) {
-				// Lone escape at end - treat as escape key
-				events = append(events, KeyEvent{Key: KeyEscape})
-				i++
-				continue
+		if p.inPaste {
+			n, ev := p.feedPaste(data[i:])
+			if ev != nil {
+				events = append(events, ev)
 			}
-
-			next := data[i+1]
-			switch next {
-			case '[':
-				// Check for SGR mouse sequence (ESC [ <)
-				if i+2 < len(data) && data[i+2] == '<' {
-					mouseEvent, consumed := parseMouseSGR(data[i:])
-					if consumed > 0 {
-						events = append(events, mouseEvent)
-						i += consumed
-						continue
-					}
-				}
-				// CSI sequence
-				key, mod, r, consumed := parseCSISequence(data[i:])
-				if consumed > 0 {
-					if key != KeyNone {
-						events = append(events, KeyEvent{Key: key, Rune: r, Mod: mod})
-					}
-					i += consumed
-					continue
-				}
-				// Failed to parse, treat as escape
-				events = append(events, KeyEvent{Key: KeyEscape})
-				i++
-				continue
-
-			case 'O':
-				// SS3 sequence (function keys)
-				if i+2 < len(data) {
-					key := parseSS3(data[i+2])
-					if key != KeyNone {
-						events = append(events, KeyEvent{Key: key})
-						i += 3
-						continue
-					}
-				}
-				// Failed to parse, treat as escape
-				events = append(events, KeyEvent{Key: KeyEscape})
-				i++
-				continue
-
-			default:
-				// Alt+key combination
-				if next >= 0x20 && next < 0x7f {
-					events = append(events, KeyEvent{Key: KeyRune, Rune: rune(next), Mod: ModAlt})
-					i += 2
-					continue
-				}
-				// Unknown sequence, treat as escape
-				events = append(events, KeyEvent{Key: KeyEscape})
-				i++
-				continue
-			}
+			i += n
+			continue
 		}
 
-		// Control characters (0x00-0x1F, except 0x1b which is handled above)
+		b := data[i]
+		if b == 0x1b {
+			ev, n, incomplete := p.feedEscape(data[i:])
+			if incomplete {
+				p.stashPartial(data[i:])
+				break
+			}
+			if ev != nil {
+				events = append(events, ev)
+			}
+			i += n
+			continue
+		}
+
 		if b < 0x20 {
 			key, r, mod := controlToKey(b)
 			events = append(events, KeyEvent{Key: key, Rune: r, Mod: mod})
@@ -95,17 +96,18 @@ func parseInput(data []byte) []Event {
 			continue
 		}
 
-		// DEL character (0x7F) is backspace on most terminals
 		if b == 0x7f {
 			events = append(events, KeyEvent{Key: KeyBackspace})
 			i++
 			continue
 		}
 
-		// Printable characters (including multi-byte UTF-8)
+		if !utf8.FullRune(data[i:]) {
+			p.stashPartial(data[i:])
+			break
+		}
 		r, size := utf8.DecodeRune(data[i:])
 		if r == utf8.RuneError && size == 1 {
-			// Invalid UTF-8, skip byte
 			i++
 			continue
 		}
@@ -113,12 +115,190 @@ func parseInput(data []byte) []Event {
 		i += size
 	}
 
-	for _, ev := range events {
-		if ke, ok := ev.(KeyEvent); ok {
-			debug.Topic("keys", "parseInput: event Key=%s Rune=%q Mod=%s", ke.Key, ke.Rune, ke.Mod)
-		} else if me, ok := ev.(MouseEvent); ok {
-			debug.Topic("keys", "parseInput: mouse Button=%d Action=%d X=%d Y=%d", me.Button, me.Action, me.X, me.Y)
+	logParsedEvents(events)
+	return events
+}
+
+// Flush resolves any carried incomplete sequence when no further bytes will arrive.
+func (p *inputParser) Flush() []Event {
+	if len(p.partial) == 0 {
+		return nil
+	}
+	frag := append([]byte(nil), p.partial...)
+	p.partial = p.partial[:0]
+	if len(frag) == 1 && frag[0] == 0x1b {
+		return []Event{KeyEvent{Key: KeyEscape}}
+	}
+	if frag[0] == 0x1b {
+		events := []Event{KeyEvent{Key: KeyEscape}}
+		return append(events, parseInput(frag[1:])...)
+	}
+	return nil
+}
+
+func (p *inputParser) appendPasteBytes(b []byte) {
+	if len(p.pasteBuf) >= maxPasteBytes {
+		return
+	}
+	rem := maxPasteBytes - len(p.pasteBuf)
+	if len(b) > rem {
+		b = b[:rem]
+	}
+	p.pasteBuf = append(p.pasteBuf, b...)
+}
+
+func (p *inputParser) appendPasteByte(b byte) {
+	if len(p.pasteBuf) < maxPasteBytes {
+		p.pasteBuf = append(p.pasteBuf, b)
+	}
+}
+
+func (p *inputParser) feedPaste(data []byte) (int, Event) {
+	for i, b := range data {
+		if b == pasteEndSeq[p.pasteMatch] {
+			p.pasteMatch++
+			if p.pasteMatch == len(pasteEndSeq) {
+				ev := PasteEvent{Text: normalizePasteBytes(p.pasteBuf)}
+				p.inPaste = false
+				p.pasteMatch = 0
+				p.pasteBuf = p.pasteBuf[:0]
+				return i + 1, ev
+			}
+			continue
 		}
+		if p.pasteMatch > 0 {
+			p.appendPasteBytes([]byte(pasteEndSeq[:p.pasteMatch]))
+			p.pasteMatch = 0
+			if b == pasteEndSeq[0] {
+				p.pasteMatch = 1
+				continue
+			}
+		}
+		p.appendPasteByte(b)
+	}
+	return len(data), nil
+}
+
+func (p *inputParser) feedEscape(rem []byte) (Event, int, bool) {
+	if len(rem) == 1 {
+		return nil, 0, true
+	}
+
+	switch rem[1] {
+	case '[':
+		if len(rem) == 2 {
+			return nil, 0, true
+		}
+		if rem[2] == '<' {
+			j := 3
+			for j < len(rem) && ((rem[j] >= '0' && rem[j] <= '9') || rem[j] == ';') {
+				j++
+			}
+			if j == len(rem) {
+				if len(rem) <= maxPartial {
+					return nil, 0, true
+				}
+				return KeyEvent{Key: KeyEscape}, 1, false
+			}
+			if rem[j] == 'M' || rem[j] == 'm' {
+				if mouseEvent, consumed := parseMouseSGR(rem[:j+1]); consumed > 0 {
+					return mouseEvent, consumed, false
+				}
+			}
+			return KeyEvent{Key: KeyEscape}, 1, false
+		}
+
+		j := 2
+		for j < len(rem) && rem[j] >= 0x30 && rem[j] <= 0x3f {
+			j++
+		}
+		for j < len(rem) && rem[j] >= 0x20 && rem[j] <= 0x2f {
+			j++
+		}
+		if j == len(rem) {
+			if len(rem) <= maxPartial {
+				return nil, 0, true
+			}
+			return KeyEvent{Key: KeyEscape}, 1, false
+		}
+		if rem[j] >= 0x40 && rem[j] <= 0x7e {
+			seqLen := j + 1
+			seq := rem[:seqLen]
+			if bytes.Equal(seq, []byte(pasteStartSeq)) {
+				p.inPaste = true
+				p.pasteMatch = 0
+				p.pasteBuf = p.pasteBuf[:0]
+				return nil, seqLen, false
+			}
+			if bytes.Equal(seq, []byte(pasteEndSeq)) {
+				return nil, seqLen, false
+			}
+			if rem[2] == '?' {
+				return nil, seqLen, false
+			}
+			key, mod, r, consumed := parseCSISequence(seq)
+			if consumed > 0 {
+				if key != KeyNone {
+					return KeyEvent{Key: key, Rune: r, Mod: mod}, consumed, false
+				}
+				return nil, consumed, false
+			}
+		}
+		return KeyEvent{Key: KeyEscape}, 1, false
+
+	case 'O':
+		if len(rem) < 3 {
+			return nil, 0, true
+		}
+		if key := parseSS3(rem[2]); key != KeyNone {
+			return KeyEvent{Key: key}, 3, false
+		}
+		return KeyEvent{Key: KeyEscape}, 1, false
+
+	default:
+		next := rem[1]
+		switch {
+		case next == '\r' || next == '\n':
+			return KeyEvent{Key: KeyEnter, Mod: ModAlt}, 2, false
+		case next == 0x7f || next == 0x08:
+			return KeyEvent{Key: KeyBackspace, Mod: ModAlt}, 2, false
+		case next == 0x09:
+			return KeyEvent{Key: KeyTab, Mod: ModAlt}, 2, false
+		case next >= 0x20 && next < 0x7f:
+			return KeyEvent{Key: KeyRune, Rune: rune(next), Mod: ModAlt}, 2, false
+		case next >= 0x01 && next <= 0x1a:
+			return KeyEvent{Key: KeyRune, Rune: rune('a' + next - 1), Mod: ModAlt | ModCtrl}, 2, false
+		default:
+			return KeyEvent{Key: KeyEscape}, 1, false
+		}
+	}
+}
+
+func logParsedEvents(events []Event) {
+	for _, ev := range events {
+		switch e := ev.(type) {
+		case KeyEvent:
+			debug.Topic("keys", "parseInput: event Key=%s Rune=%q Mod=%s", e.Key, e.Rune, e.Mod)
+		case MouseEvent:
+			debug.Topic("keys", "parseInput: mouse Button=%d Action=%d X=%d Y=%d", e.Button, e.Action, e.X, e.Y)
+		case PasteEvent:
+			debug.Topic("keys", "parseInput: paste (%d bytes)", len(e.Text))
+		}
+	}
+}
+
+// parseInput parses buffered bytes into events.
+// Handles:
+// - Single printable characters -> KeyEvent{Key: KeyRune, Rune: r}
+// - Control characters (0x00-0x1F) -> appropriate KeyEvent
+// - CSI sequences (\x1b[...) -> Arrow keys, function keys with modifiers, bracketed paste
+// - SS3 sequences (\x1bO...) -> Some function keys
+// - Alt+key: \x1b + key -> KeyEvent with ModAlt
+func parseInput(data []byte) []Event {
+	var p inputParser
+	events := p.Feed(data)
+	if tail := p.Flush(); len(tail) > 0 {
+		events = append(events, tail...)
 	}
 	return events
 }
@@ -175,18 +355,27 @@ func parseCSISequence(data []byte) (Key, Modifier, rune, int) {
 		return KeyNone, ModNone, 0, 0
 	}
 
-	// Parse parameters (numbers separated by ;)
+	// Parse parameters (numbers separated by ;, ignoring colon sub-parameters)
 	var params []int
 	currentParam := 0
 	hasParam := false
+	inSubParam := false
 	i := 2
 
 	for i < len(data) {
 		b := data[i]
 
 		if b >= '0' && b <= '9' {
-			currentParam = currentParam*10 + int(b-'0')
-			hasParam = true
+			if !inSubParam {
+				currentParam = currentParam*10 + int(b-'0')
+				hasParam = true
+			}
+			i++
+			continue
+		}
+
+		if b == ':' {
+			inSubParam = true
 			i++
 			continue
 		}
@@ -195,6 +384,7 @@ func parseCSISequence(data []byte) (Key, Modifier, rune, int) {
 			params = append(params, currentParam)
 			currentParam = 0
 			hasParam = false
+			inSubParam = false
 			i++
 			continue
 		}
@@ -296,8 +486,8 @@ func parseCSI(params []int, final byte) (Key, Modifier) {
 	case 'S':
 		return KeyF4, mod
 	case 'Z':
-		// Backtab (Shift+Tab) - CSI Z
-		return KeyTab, ModShift
+		// Backtab (Shift+Tab) - CSI Z or CSI 1;mod Z
+		return KeyTab, mod | ModShift
 	}
 
 	return KeyNone, ModNone
