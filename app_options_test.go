@@ -319,6 +319,7 @@ func TestAppFlagAndCallbackOptions(t *testing.T) {
 	globalKeyCalls := 0
 	preRenderCalls := 0
 	postRenderCalls := 0
+	interruptCalls := 0
 
 	type tc struct {
 		opt    AppOption
@@ -395,6 +396,23 @@ func TestAppFlagAndCallbackOptions(t *testing.T) {
 				app.preRenderHook()
 				if preRenderCalls != 1 {
 					t.Fatalf("hook called %d times, want 1", preRenderCalls)
+				}
+			},
+		},
+		"WithOnInterrupt sets onInterrupt": {
+			opt: WithOnInterrupt(func() bool {
+				interruptCalls++
+				return interruptCalls >= 2
+			}),
+			assert: func(t *testing.T, app *App) {
+				if app.onInterrupt == nil {
+					t.Fatal("expected onInterrupt to be set")
+				}
+				if app.onInterrupt() {
+					t.Fatal("first interrupt should return false")
+				}
+				if !app.onInterrupt() {
+					t.Fatal("second interrupt should return true")
 				}
 			},
 		},

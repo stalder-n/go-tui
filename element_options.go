@@ -515,3 +515,19 @@ func WithTag(tag string) Option {
 		e.tag = tag
 	}
 }
+
+// WithOnLayout installs a callback invoked once per frame with this element's
+// final computed layout box.
+func WithOnLayout(fn func(*Element)) Option {
+	return func(e *Element) {
+		e.SetOnLayout(fn)
+	}
+}
+
+// WithMeasure installs a custom content height measurer for HeightForWidth,
+// allowing custom components to compute wrapped height at an assigned width.
+func WithMeasure(fn func(contentWidth int) int) Option {
+	return func(e *Element) {
+		e.SetMeasure(fn)
+	}
+}

@@ -138,15 +138,31 @@ func (f *focusManager) setFocusIndex(idx int) {
 	f.elements[idx].Focus()
 }
 
-// SetFocus moves focus to the specified element.
-// Does nothing if the element is not registered or not focusable.
+// SetFocus moves focus to the specified element (or a mounted Component's
+// first focusable element). Does nothing if not registered or not focusable.
 func (f *focusManager) SetFocus(elem Focusable) {
+	if elem == nil {
+		return
+	}
 	// Find the element
 	idx := -1
 	for i, e := range f.elements {
 		if e == elem {
 			idx = i
 			break
+		}
+	}
+	if idx == -1 {
+		if comp, ok := elem.(Component); ok {
+			for i, e := range f.elements {
+				if el, isEl := e.(*Element); isEl && el.IsFocusable() {
+					if owner, _ := focusOwner(el); owner != nil && sameOwner(owner, comp) {
+						idx = i
+						elem = el
+						break
+					}
+				}
+			}
 		}
 	}
 	if idx == -1 || !elem.IsFocusable() {

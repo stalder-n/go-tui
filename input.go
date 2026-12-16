@@ -42,6 +42,7 @@ type Input struct {
 var (
 	_ Component       = (*Input)(nil)
 	_ KeyListener     = (*Input)(nil)
+	_ PasteListener   = (*Input)(nil)
 	_ WatcherProvider = (*Input)(nil)
 	_ Focusable       = (*Input)(nil)
 	_ AppBinder       = (*Input)(nil)
@@ -257,7 +258,7 @@ func (inp *Input) Render(app *App) *Element {
 	// The viewport was sliced for this width; a frame laid out at another
 	// width re-renders so the text fills the box the engine gave it.
 	rendered := inp.visibleWidth()
-	root.setOnLayout(func(e *Element) {
+	root.SetOnLayout(func(e *Element) {
 		inp.layoutWidth = e.ContentRect().Width
 		inp.laidOut = true
 		if inp.layoutWidth != rendered {
@@ -338,8 +339,26 @@ func (inp *Input) IsFocused() bool {
 	return inp.focused.Get()
 }
 
-// HandleEvent processes keyboard events.
+func sanitizeSingleLinePaste(s string) string {
+	norm := strings.TrimRight(normalizePasteText(s), "\n")
+	return strings.ReplaceAll(norm, "\n", " ")
+}
+
+// HandlePaste inserts pasted text at the cursor when focused, flattening
+// internal newlines to spaces without firing onSubmit.
+func (inp *Input) HandlePaste(pe PasteEvent) bool {
+	if !inp.focused.Get() {
+		return false
+	}
+	inp.insertString(sanitizeSingleLinePaste(pe.Text))
+	return true
+}
+
+// HandleEvent processes keyboard and paste events.
 func (inp *Input) HandleEvent(e Event) bool {
+	if pe, ok := e.(PasteEvent); ok {
+		return inp.HandlePaste(pe)
+	}
 	ke, ok := e.(KeyEvent)
 	if !ok {
 		return false

@@ -1212,3 +1212,28 @@ func TestInput_ZeroWidthSettles(t *testing.T) {
 		t.Errorf("visibleWidth() = %d, want 0 for a fully shrunk item", got)
 	}
 }
+
+func TestInput_HandlePaste(t *testing.T) {
+	app := newTestApp(40, 3)
+	submitted := 0
+	inp := NewInput(
+		WithInputWidth(30),
+		WithInputOnSubmit(func(string) { submitted++ }),
+	)
+	inp.BindApp(app)
+
+	if inp.HandlePaste(PasteEvent{Text: "ignored"}) {
+		t.Fatal("unfocused Input should not consume PasteEvent")
+	}
+
+	inp.Focus()
+	if !inp.HandleEvent(PasteEvent{Text: "hello\r\nworld\n"}) {
+		t.Fatal("focused Input should consume PasteEvent")
+	}
+	if got := inp.Text(); got != "hello world" {
+		t.Errorf("Text() = %q, want %q", got, "hello world")
+	}
+	if submitted != 0 {
+		t.Errorf("onSubmit called %d times on paste, want 0", submitted)
+	}
+}

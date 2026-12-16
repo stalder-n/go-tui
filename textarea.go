@@ -31,6 +31,7 @@ type TextArea struct {
 	// Zero is a real width (a fully shrunk flex item), so it cannot mean unset.
 	layoutWidth int
 	laidOut     bool
+	scrollRow   int // vertical scroll offset when wrapped rows exceed maxHeight
 
 	// Reactive state
 	text      *State[string]
@@ -43,6 +44,7 @@ type TextArea struct {
 var (
 	_ Component       = (*TextArea)(nil)
 	_ KeyListener     = (*TextArea)(nil)
+	_ PasteListener   = (*TextArea)(nil)
 	_ WatcherProvider = (*TextArea)(nil)
 	_ Focusable       = (*TextArea)(nil)
 	_ AppBinder       = (*TextArea)(nil)
@@ -104,6 +106,7 @@ func (t *TextArea) Text() string {
 func (t *TextArea) SetText(s string) {
 	t.text.Set(s)
 	t.cursorPos.Set(utf8.RuneCountInString(s))
+	t.scrollToCursor(t.wrapText(), t.wrapWidth())
 	if t.onChange != nil {
 		t.onChange(t.text.Get())
 	}
@@ -113,9 +116,15 @@ func (t *TextArea) SetText(s string) {
 func (t *TextArea) Clear() {
 	t.text.Set("")
 	t.cursorPos.Set(0)
+	t.scrollRow = 0
 	if t.onChange != nil {
 		t.onChange(t.text.Get())
 	}
+}
+
+// ScrollRow returns the current vertical scroll offset (0-indexed first visible row).
+func (t *TextArea) ScrollRow() int {
+	return t.scrollRow
 }
 
 // CursorPos returns the cursor position as a grapheme-cluster index: the count
@@ -134,6 +143,7 @@ func (t *TextArea) SetCursorPos(pos int) {
 	}
 	t.cursorPos.Set(clusterIndexToRuneIndex(text, pos))
 	t.blink.Set(true)
+	t.scrollToCursor(t.wrapText(), t.wrapWidth())
 }
 
 // InsertText inserts s at the cursor and advances the cursor past it. Insertion
@@ -166,21 +176,43 @@ func (t *TextArea) insertString(s string) {
 	// a trailing combining mark glues to its base and the cursor lands after it.
 	t.cursorPos.Set(clusterEnd(newText, pos+len(insert)-1))
 	t.blink.Set(true)
+	t.scrollToCursor(t.wrapText(), t.wrapWidth())
 	if t.onChange != nil {
 		t.onChange(t.text.Get())
 	}
 }
 
-// contentRows returns the number of content rows to render for lines wrapped
-// at width: the wrapped lines plus the phantom cursor row, clamped to
-// maxHeight. Note that when content exceeds maxHeight the rows below the clamp
-// (including the cursor's row) are clipped; the textarea has no scroll-to-cursor.
-func (t *TextArea) contentRows(lines []string, width int) int {
+func (t *TextArea) totalContentRows(lines []string, width int) int {
 	rows := len(lines)
 	if t.phantomCursorRow(lines, width) {
 		rows++
 	}
-	rows = max(rows, 1)
+	return max(rows, 1)
+}
+
+func (t *TextArea) scrollToCursor(lines []string, width int) {
+	totalRows := t.totalContentRows(lines, width)
+	if t.maxHeight <= 0 || totalRows <= t.maxHeight {
+		t.scrollRow = 0
+		return
+	}
+	visible := t.maxHeight
+	maxScroll := totalRows - visible
+	if t.focused.Get() {
+		cursorRow, _ := t.cursorRowColAt(lines, width)
+		if cursorRow < t.scrollRow {
+			t.scrollRow = cursorRow
+		} else if cursorRow >= t.scrollRow+visible {
+			t.scrollRow = cursorRow - visible + 1
+		}
+	}
+	t.scrollRow = min(max(t.scrollRow, 0), maxScroll)
+}
+
+// contentRows returns the number of content rows to render for lines wrapped
+// at width: the wrapped lines plus the phantom cursor row, clamped to maxHeight.
+func (t *TextArea) contentRows(lines []string, width int) int {
+	rows := t.totalContentRows(lines, width)
 	if t.maxHeight > 0 && rows > t.maxHeight {
 		rows = t.maxHeight
 	}
@@ -199,6 +231,7 @@ func (t *TextArea) Height() int {
 func (t *TextArea) Render(app *App) *Element {
 	wrapWidth := t.wrapWidth()
 	lines := t.wrapTextAt(wrapWidth)
+	t.scrollToCursor(lines, wrapWidth)
 	rows := t.contentRows(lines, wrapWidth)
 
 	opts := []Option{
@@ -222,7 +255,7 @@ func (t *TextArea) Render(app *App) *Element {
 	}
 	// The rows were wrapped for this width; a frame laid out at another width
 	// re-renders so the rows match the box the engine gave it.
-	root.setOnLayout(func(e *Element) {
+	root.SetOnLayout(func(e *Element) {
 		t.layoutWidth = e.ContentRect().Width
 		t.laidOut = true
 		if t.layoutWidth != wrapWidth {
@@ -253,7 +286,7 @@ func (t *TextArea) Render(app *App) *Element {
 		if style.Width.IsFixed() {
 			root.Apply(WithHeight(totalHeight))
 		} else {
-			root.setMeasure(func(contentWidth int) int {
+			root.SetMeasure(func(contentWidth int) int {
 				return t.contentRows(t.wrapTextAt(contentWidth), contentWidth)
 			})
 		}
@@ -273,7 +306,7 @@ func (t *TextArea) Render(app *App) *Element {
 		root.AddChild(New(WithText(t.placeholder), WithTextStyle(t.placeholderStyle)))
 	} else {
 		for i := range rows {
-			root.AddChild(New(WithText(t.lineWithCursor(i)), WithTextStyle(t.textStyle), WithWrap(false)))
+			root.AddChild(New(WithText(t.lineWithCursorAt(lines, wrapWidth, t.scrollRow+i)), WithTextStyle(t.textStyle), WithWrap(false)))
 		}
 	}
 
@@ -299,6 +332,7 @@ func (t *TextArea) Focus() {
 	}
 	t.focused.Set(true)
 	t.blink.Set(true)
+	t.scrollToCursor(t.wrapText(), t.wrapWidth())
 }
 
 // Blur is called when the text area loses focus. Idempotent.
@@ -314,8 +348,21 @@ func (t *TextArea) IsFocused() bool {
 	return t.focused.Get()
 }
 
-// HandleEvent processes keyboard events.
+// HandlePaste inserts pasted text at the cursor when focused, preserving
+// newlines without firing onSubmit.
+func (t *TextArea) HandlePaste(pe PasteEvent) bool {
+	if !t.focused.Get() {
+		return false
+	}
+	t.insertString(normalizePasteText(pe.Text))
+	return true
+}
+
+// HandleEvent processes keyboard and paste events.
 func (t *TextArea) HandleEvent(e Event) bool {
+	if pe, ok := e.(PasteEvent); ok {
+		return t.HandlePaste(pe)
+	}
 	ke, ok := e.(KeyEvent)
 	if !ok {
 		return false
@@ -411,6 +458,7 @@ func (t *TextArea) backspace(ke KeyEvent) {
 		newRunes := append(runes[:snapped], runes[pos:]...)
 		t.text.Set(string(newRunes))
 		t.cursorPos.Set(snapped)
+		t.scrollToCursor(t.wrapText(), t.wrapWidth())
 		if t.onChange != nil {
 			t.onChange(t.text.Get())
 		}
@@ -426,6 +474,7 @@ func (t *TextArea) delete(ke KeyEvent) {
 		end := clusterEnd(text, pos)
 		newRunes := append(runes[:pos], runes[end:]...)
 		t.text.Set(string(newRunes))
+		t.scrollToCursor(t.wrapText(), t.wrapWidth())
 		if t.onChange != nil {
 			t.onChange(t.text.Get())
 		}
@@ -439,6 +488,7 @@ func (t *TextArea) moveLeft(ke KeyEvent) {
 	if pos > 0 {
 		t.cursorPos.Set(snapRuneToClusterStart(text, pos-1))
 		t.blink.Set(true)
+		t.scrollToCursor(t.wrapText(), t.wrapWidth())
 	}
 }
 
@@ -449,6 +499,7 @@ func (t *TextArea) moveRight(ke KeyEvent) {
 	if pos < utf8.RuneCountInString(text) {
 		t.cursorPos.Set(clusterEnd(text, pos))
 		t.blink.Set(true)
+		t.scrollToCursor(t.wrapText(), t.wrapWidth())
 	}
 }
 
@@ -464,6 +515,7 @@ func (t *TextArea) moveUp(ke KeyEvent) {
 		}
 		t.cursorPos.Set(t.posFromRowCol(lines, row-1, col))
 		t.blink.Set(true)
+		t.scrollToCursor(lines, t.wrapWidth())
 	}
 }
 
@@ -479,6 +531,7 @@ func (t *TextArea) moveDown(ke KeyEvent) {
 		}
 		t.cursorPos.Set(t.posFromRowCol(lines, row+1, col))
 		t.blink.Set(true)
+		t.scrollToCursor(lines, t.wrapWidth())
 	}
 }
 
@@ -488,6 +541,7 @@ func (t *TextArea) moveHome(ke KeyEvent) {
 	row, _ := t.cursorRowCol(lines)
 	t.cursorPos.Set(t.posFromRowCol(lines, row, 0))
 	t.blink.Set(true)
+	t.scrollToCursor(lines, t.wrapWidth())
 }
 
 // moveEnd moves cursor to end of current line.
@@ -501,6 +555,7 @@ func (t *TextArea) moveEnd(ke KeyEvent) {
 	}
 	t.cursorPos.Set(t.posFromRowCol(lines, row, utf8.RuneCountInString(lines[row])))
 	t.blink.Set(true)
+	t.scrollToCursor(lines, t.wrapWidth())
 }
 
 // submit calls the onSubmit callback. Does not fire onChange
@@ -730,12 +785,19 @@ func (t *TextArea) cursorColRow() (col, row int, visible bool) {
 	if !t.focused.Get() {
 		return 0, 0, false
 	}
-	lines := t.wrapText()
-	r, runeCol := t.cursorRowCol(lines)
+	w := t.wrapWidth()
+	lines := t.wrapTextAt(w)
+	t.scrollToCursor(lines, w)
+	r, runeCol := t.cursorRowColAt(lines, w)
+	visRow := r - t.scrollRow
+	visibleRows := t.contentRows(lines, w)
+	if visRow < 0 || visRow >= visibleRows {
+		return 0, 0, false
+	}
 
 	// On the phantom row past the last wrapped line the cursor sits at column 0.
 	if r >= len(lines) {
-		return 0, r, true
+		return 0, visRow, true
 	}
 
 	// Convert the rune column within the line to a display column.
@@ -745,13 +807,17 @@ func (t *TextArea) cursorColRow() (col, row int, visible bool) {
 		runeCol = len(runes)
 	}
 	col = stringWidth(string(runes[:runeCol]))
-	return col, r, true
+	return col, visRow, true
 }
 
 // lineWithCursor returns a line with the cursor character inserted.
 func (t *TextArea) lineWithCursor(lineIdx int) string {
-	lines := t.wrapText()
-	row, col := t.cursorRowCol(lines)
+	w := t.wrapWidth()
+	return t.lineWithCursorAt(t.wrapTextAt(w), w, lineIdx)
+}
+
+func (t *TextArea) lineWithCursorAt(lines []string, wrapWidth, lineIdx int) string {
+	row, col := t.cursorRowColAt(lines, wrapWidth)
 
 	if lineIdx >= len(lines) {
 		// Phantom row hosting the cursor past a display-full last line.
@@ -781,7 +847,7 @@ func (t *TextArea) lineWithCursor(lineIdx int) string {
 			// its end (see cursorRowCol), where an appended cursor would be
 			// clipped. Overlay the last cell instead, like a block cursor
 			// sitting on the character.
-			if w := t.wrapWidth(); w > 0 && stringWidth(line) >= w && len(runes) > 0 {
+			if wrapWidth > 0 && stringWidth(line) >= wrapWidth && len(runes) > 0 {
 				if !t.blink.Get() {
 					return line
 				}

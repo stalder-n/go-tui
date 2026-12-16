@@ -36,12 +36,28 @@ func (a *App) Open() (retErr error) {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt)
 	go func() {
-		select {
-		case <-sigCh:
-			a.Stop()
-		case <-a.stopCh:
+		defer signal.Stop(sigCh)
+		for {
+			select {
+			case <-sigCh:
+				if a.onInterrupt == nil {
+					a.Stop()
+					return
+				}
+				fn := a.onInterrupt
+				select {
+				case a.inputEvents <- UpdateEvent{fn: func() {
+					if fn() {
+						a.Stop()
+					}
+				}}:
+				case <-a.stopCh:
+					return
+				}
+			case <-a.stopCh:
+				return
+			}
 		}
-		signal.Stop(sigCh)
 	}()
 
 	// Handle SIGWINCH (terminal resize)
@@ -52,6 +68,7 @@ func (a *App) Open() (retErr error) {
 
 	// Store cleanup functions for Close()
 	a.signalCleanup = func() {
+		signal.Stop(sigCh)
 		cleanupResize()
 		cleanupSuspend()
 	}

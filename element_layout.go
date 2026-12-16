@@ -37,9 +37,9 @@ func (e *Element) SetLayout(l LayoutResult) {
 	e.layout = l
 }
 
-// setOnLayout installs a callback the render walk runs once per frame with
+// SetOnLayout installs a callback the render walk runs once per frame with
 // this element's final computed box.
-func (e *Element) setOnLayout(fn func(*Element)) {
+func (e *Element) SetOnLayout(fn func(*Element)) {
 	e.onLayout = fn
 }
 
@@ -52,9 +52,9 @@ func (e *Element) reportLayout() {
 	}
 }
 
-// setMeasure installs the content measurer HeightForWidth consults instead of
+// SetMeasure installs the content measurer HeightForWidth consults instead of
 // the children: fn receives the content width and returns the content height.
-func (e *Element) setMeasure(fn func(contentWidth int) int) {
+func (e *Element) SetMeasure(fn func(contentWidth int) int) {
 	e.measure = fn
 }
 
