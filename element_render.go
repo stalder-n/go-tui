@@ -159,7 +159,9 @@ func renderElement(buf *Buffer, e *Element, inherited inheritedStyle) {
 			if child.overlay {
 				continue
 			}
-			renderClippedElement(buf, child, clipRect, 0, 0, clipRect.X, clipRect.Y, rc.childInherited)
+			// Unlike scroll content, these children are already laid out in absolute
+			// coordinates, so no viewport origin is added.
+			renderClippedElement(buf, child, clipRect, 0, 0, 0, 0, rc.childInherited)
 		}
 	} else {
 		for _, child := range e.children {
